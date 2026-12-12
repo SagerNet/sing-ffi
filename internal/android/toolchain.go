@@ -72,11 +72,21 @@ func toolchain(p project.Platform) (string, []target, error) {
 
 func (t target) environment(bin string, p project.Platform) []string {
 	flags := " --target=" + t.triple + strconv.Itoa(p.MinSDK)
+	ldflags := "-Wl,-z,max-page-size=16384,-soname,lib" + p.LibName + ".so"
+	switch {
+	case p.MinSDK >= 28:
+		ldflags += ",--pack-dyn-relocs=android+relr"
+		if p.MinSDK < 30 {
+			ldflags += ",--use-android-relr-tags"
+		}
+	case p.MinSDK >= 23:
+		ldflags += ",--pack-dyn-relocs=android"
+	}
 	env := []string{
 		"GOOS=android", "GOARCH=" + t.arch, "CGO_ENABLED=1",
 		fmt.Sprintf("CC=%q%s", filepath.Join(bin, "clang"), flags),
 		fmt.Sprintf("CXX=%q%s", filepath.Join(bin, "clang++"), flags),
-		"CGO_LDFLAGS=-Wl,-z,max-page-size=16384,-soname,lib" + p.LibName + ".so",
+		"CGO_LDFLAGS=" + ldflags,
 	}
 	if t.arch == "arm" {
 		env = append(env, "GOARM=7")
