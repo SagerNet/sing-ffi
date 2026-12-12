@@ -1,0 +1,10 @@
+# sing-ffi
+
+Native Swift, Kotlin and C# bindings for Go.
+
+## Beyond gomobile
+
+- Structs, fixed-size arrays and nested slices pass by value. A Go `[][]byte` maps to Swift `[Data]`, Kotlin `List<ByteArray>` and C# `byte[][]`.
+- Swift async functions, Kotlin suspending functions and C# tasks propagate cancellation to Go's `context.Context`.
+- Incremental builds skip binding generation, native linking and packaging when inputs and outputs are unchanged.
+- One project builds Swift packages with XCFrameworks, Android AARs, Maven repositories and NuGet packages.
