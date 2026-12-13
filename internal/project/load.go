@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"go/version"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -98,6 +100,7 @@ func (c Project) Job(p Platform, debug bool) (Job, error) {
 		return Job{}, err
 	}
 	j := Job{Exclude: c.Exclude, Name: c.Name, Dir: c.Package, Platform: p}
+	var goVersion string
 	for _, target := range p.Targets {
 		if p.Type == "android" {
 			target = "android/" + target
@@ -114,7 +117,18 @@ func (c Project) Job(p Platform, debug bool) (Job, error) {
 		}
 		osName, _, _ := strings.Cut(target, "/")
 		if osName == "macos" && p.Type == "apple" {
-			flags.apply(Changes{LDFlagsAppend: "-macos=" + p.MacOSVersion})
+			if goVersion == "" {
+				cmd := exec.Command("go", "env", "GOVERSION")
+				cmd.Dir = c.Package
+				output, err := cmd.Output()
+				if err != nil {
+					return Job{}, E.Cause(err, "read Go toolchain version")
+				}
+				goVersion = strings.TrimPrefix(strings.TrimSpace(string(output)), "devel ")
+			}
+			if version.Compare(goVersion, "go1.27") >= 0 {
+				flags.apply(Changes{LDFlagsAppend: "-macos=" + p.MacOSVersion})
+			}
 		}
 		if osName == "macos" || osName == "tvos" {
 			flags.apply(Changes{TagsAppend: []string{osName}})

@@ -1,6 +1,6 @@
 module github.com/sagernet/sing-ffi
 
-go 1.27.0
+go 1.26.0
 
 require (
 	github.com/sagernet/sing v0.9.7-0.20261206004715-de294b3b5cc2
