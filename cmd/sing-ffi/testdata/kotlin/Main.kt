@@ -3,21 +3,28 @@ import ffi.catalog.GoContext
 import ffi.catalog.GoException
 import ffi.catalog.Group
 import ffi.catalog.Item
+import ffi.catalog.Resolver
 import ffi.catalog.Selection
 import ffi.catalog.Store
 import ffi.catalog.TitleIteratorRef
 import ffi.catalog.check as checkContext
 import ffi.catalog.choose
 import ffi.catalog.fetch
+import ffi.catalog.hold
 import ffi.catalog.newPreferences
 import ffi.catalog.newStore
+import ffi.catalog.resolveAll
 import ffi.catalog.samples
 import ffi.catalog.update
 import ffi.catalog.wait
 import ffi.catalog.waiting
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -105,6 +112,52 @@ fun main() = runBlocking {
         val waiter = launch { wait() }
         while (!waiting()) delay(1)
         waiter.cancelAndJoin()
+        while (waiting()) delay(1)
+
+        val barrier = 8
+        val remaining = AtomicInteger(barrier)
+        val gate = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        val blockHold = AtomicBoolean(false)
+        val resolver = object : Resolver {
+            override suspend fun resolve(title: String): String {
+                if (title.isEmpty()) {
+                    delay(1)
+                    throw IllegalArgumentException("空\u0000🌙")
+                }
+                if (remaining.decrementAndGet() == 0) {
+                    gate.complete(Unit)
+                } else {
+                    gate.await()
+                }
+                return "[$title]"
+            }
+
+            override suspend fun hold() {
+                if (!blockHold.get()) {
+                    delay(1)
+                    return
+                }
+                started.complete(Unit)
+                try {
+                    awaitCancellation()
+                } catch (e: CancellationException) {
+                    cancelled.complete(Unit)
+                    throw e
+                }
+            }
+        }
+        val titles = List(barrier) { "$title #$it" }
+        check(resolveAll(resolver, titles) == titles.map { "[$it]" })
+        val asyncError = runCatching { resolveAll(resolver, listOf("")) }.exceptionOrNull()
+        check(asyncError is GoException && asyncError.message == "空\u0000🌙")
+        hold(resolver)
+        blockHold.set(true)
+        val blocked = launch { hold(resolver) }
+        started.await()
+        blocked.cancelAndJoin()
+        cancelled.await()
         while (waiting()) delay(1)
     }
 }

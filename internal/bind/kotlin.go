@@ -55,15 +55,26 @@ import java.nio.ByteOrder
 import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeoutException
 `, strings.Join(common.Map(strings.Split(m.javaPackage, "."), kotlinIdentifier), "."))
-	if m.hasAsync() {
-		if jvm {
-			b.WriteString(`import java.util.concurrent.CompletableFuture
-import kotlinx.coroutines.CoroutineScope
+	if m.hasAsync() && jvm {
+		b.WriteString("import java.util.concurrent.CompletableFuture\n")
+	}
+	if m.hasAsync() && jvm || m.hasAsyncCallbacks() {
+		b.WriteString(`import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.future.future
 `)
-		}
+	}
+	if m.hasAsyncCallbacks() {
+		b.WriteString(`import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.launch
+`)
+	}
+	if m.hasAsync() && jvm {
+		b.WriteString("import kotlinx.coroutines.future.future\n")
+	}
+	if m.hasAsync() {
 		b.WriteString(`import kotlinx.coroutines.suspendCancellableCoroutine
 
 internal fun interface Completion {
@@ -129,6 +140,52 @@ internal object Native {
 		b.WriteString(`    external fun createCallback(callback: _Callback): Long
     external fun releaseCallback(token: Long)
 `)
+		if m.hasAsyncCallbacks() {
+			b.WriteString(`    external fun completeCallback(id: Long, data: ByteArray?, failed: Int): Boolean
+
+    private val callbackScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val callbackTasks = HashMap<Long, Job>()
+
+    fun startCallback(id: Long, block: suspend () -> Unit) {
+        val job = callbackScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                block()
+            } catch (e: Throwable) {
+                val status = when (e) {
+                    is TimeoutCancellationException, is TimeoutException -> 3
+                    is CancellationException -> 2
+                    else -> 1
+                }
+                completeCallback(id, (e.message ?: e.javaClass.name).encodeToByteArray(), status)
+            }
+        }
+        synchronized(callbackTasks) {
+            callbackTasks[id] = job
+        }
+        try {
+            job.invokeOnCompletion {
+                synchronized(callbackTasks) {
+                    callbackTasks.remove(id)
+                }
+            }
+            job.start()
+        } catch (e: Throwable) {
+            synchronized(callbackTasks) {
+                callbackTasks.remove(id)
+            }
+            job.cancel()
+            throw e
+        }
+    }
+
+    fun cancelCallback(id: Long) {
+        val job = synchronized(callbackTasks) {
+            callbackTasks.remove(id)
+        }
+        job?.cancel()
+    }
+`)
+		}
 	}
 	if m.hasAsync() {
 		b.WriteString(`    external fun start(index: Int, handle: Long, input: ByteArray, callback: Completion)

@@ -131,3 +131,77 @@ struct FirstSelection: Selection {
 
 let selected = try choose(FirstSelection(store: store), store)
 precondition(selected == formatted)
+
+actor AsyncResolver: Resolver {
+    let barrier: Int
+    let block: Bool
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private(set) var started = false
+    private(set) var cancelled = false
+
+    init(barrier: Int = 1, block: Bool = false) {
+        self.barrier = barrier
+        self.block = block
+    }
+
+    func resolve(_ title: String) async throws -> String {
+        if title.isEmpty {
+            try await Task.sleep(for: .milliseconds(1))
+            throw NSError(domain: "catalog", code: 2, userInfo: [NSLocalizedDescriptionKey: "解析失败"])
+        }
+        if waiters.count + 1 < barrier {
+            await withCheckedContinuation { waiters.append($0) }
+        } else {
+            let pending = waiters
+            waiters.removeAll()
+            for waiter in pending { waiter.resume() }
+        }
+        return "[\(title)]"
+    }
+
+    func hold() async throws {
+        if !block {
+            try await Task.sleep(for: .milliseconds(1))
+            return
+        }
+        started = true
+        do {
+            try await Task.sleep(for: .seconds(30))
+            fatalError("missed cancellation")
+        } catch is CancellationError {
+            cancelled = true
+            throw CancellationError()
+        }
+    }
+}
+
+let titles = (0..<8).map { "\(title) #\($0)" }
+let resolver = AsyncResolver(barrier: titles.count)
+let resolved = try await resolveAll(resolver, titles)
+precondition(resolved == titles.map { "[\($0)]" })
+do {
+    _ = try await resolveAll(resolver, [""])
+    fatalError("ignored async callback error")
+} catch let error as CatalogError {
+    precondition(error.message == "解析失败")
+}
+try await hold(resolver)
+
+let blocking = AsyncResolver(block: true)
+let blocked = Task { try await hold(blocking) }
+let startDeadline = ContinuousClock.now + .seconds(5)
+while !(await blocking.started) {
+    precondition(ContinuousClock.now < startDeadline, "callback never started")
+    await Task.yield()
+}
+blocked.cancel()
+do {
+    try await blocked.value
+    fatalError("ignored callback cancellation")
+} catch is CancellationError {}
+let cancelDeadline = ContinuousClock.now + .seconds(5)
+while !(await blocking.cancelled) {
+    precondition(ContinuousClock.now < cancelDeadline, "callback never received cancellation")
+    await Task.yield()
+}
+precondition(!waiting())

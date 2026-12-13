@@ -88,6 +88,9 @@ JNIEXPORT void JNICALL %[2]sreleaseObject(JNIEnv *env, jobject self, jlong handl
 		if m.hasCallbacks() {
 			b.WriteString("static jmethodID call;\n")
 		}
+		if m.hasAsyncCallbacks() {
+			b.WriteString("static jobject native;\nstatic jmethodID cancelCallback;\n")
+		}
 		fmt.Fprintf(&b, `
 JNIEXPORT jboolean JNICALL %sinitialize(JNIEnv *env, jobject self) {
     if ((*env)->GetJavaVM(env, &jvm) != JNI_OK) return JNI_FALSE;
@@ -105,6 +108,15 @@ JNIEXPORT jboolean JNICALL %sinitialize(JNIEnv *env, jobject self) {
     call = (*env)->GetMethodID(env, callback, "call", "(I[B)[B");
     if (!call) return JNI_FALSE;
 `, pkg)
+		}
+		if m.hasAsyncCallbacks() {
+			b.WriteString(`    native = (*env)->NewGlobalRef(env, self);
+    if (!native) return JNI_FALSE;
+    jclass nativeClass = (*env)->GetObjectClass(env, self);
+    if (!nativeClass) return JNI_FALSE;
+    cancelCallback = (*env)->GetMethodID(env, nativeClass, "cancelCallback", "(J)V");
+    if (!cancelCallback) return JNI_FALSE;
+`)
 		}
 		b.WriteString(`    return JNI_TRUE;
 }
@@ -131,7 +143,19 @@ static void dispatch(uintptr_t user, int32_t method, void *data, size_t size, %[
     }
     if (method == -1) {
         (*env)->DeleteGlobalRef(env, callback);
-    } else {
+    }`, m.name)
+		if m.hasAsyncCallbacks() {
+			b.WriteString(` else if (method == -2) {
+        if (data && size == 8) {
+            const uint8_t *p = (const uint8_t *)data;
+            uint64_t id = (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24) |
+                ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) | ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+            (*env)->CallVoidMethod(env, native, cancelCallback, (jlong)id);
+            if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        }
+    }`)
+		}
+		fmt.Fprintf(&b, ` else {
         jbyteArray input = bytes(env, data, size);
         jbyteArray output = NULL;
         if (input) {
@@ -170,6 +194,18 @@ JNIEXPORT void JNICALL %[2]sreleaseCallback(JNIEnv *env, jobject self, jlong tok
     ffi_%[1]s_callback_release(token);
 }
 `, m.name, prefix)
+		if m.hasAsyncCallbacks() {
+			fmt.Fprintf(&b, `
+JNIEXPORT jboolean JNICALL %[2]scompleteCallback(JNIEnv *env, jobject self, jlong id, jbyteArray data, jint failed) {
+    jsize size = data ? (*env)->GetArrayLength(env, data) : 0;
+    jbyte *ptr = size ? (*env)->GetByteArrayElements(env, data, NULL) : NULL;
+    if (size && !ptr) return JNI_FALSE;
+    int32_t accepted = ffi_%[1]s_callback_complete((uint64_t)id, ptr, size, failed);
+    if (ptr) (*env)->ReleaseByteArrayElements(env, data, ptr, JNI_ABORT);
+    return accepted ? JNI_TRUE : JNI_FALSE;
+}
+`, m.name, prefix)
+		}
 	}
 	if m.hasAsync() {
 		fmt.Fprintf(&b, `

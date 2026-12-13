@@ -20,6 +20,7 @@ type Sources struct {
 	Job                  *project.Job
 	JavaPackage, LibName string
 	Async, Callbacks     bool
+	AsyncCallbacks       bool
 	Name                 string
 	Go, Header, Swift    []byte
 	Kotlin, JNI, CSharp  []byte
@@ -111,7 +112,7 @@ func Generate(ctx context.Context, job *project.Job, env ...string) (*Sources, e
 	if err != nil {
 		return nil, E.Cause(err, "format Go bindings")
 	}
-	sources := &Sources{Name: job.Name, Job: job, JavaPackage: m.javaPackage, LibName: m.libName, Async: m.hasAsync(), Callbacks: m.hasCallbacks(), Go: src}
+	sources := &Sources{Name: job.Name, Job: job, JavaPackage: m.javaPackage, LibName: m.libName, Async: m.hasAsync(), Callbacks: m.hasCallbacks(), AsyncCallbacks: m.hasAsyncCallbacks(), Go: src}
 	switch target := job.Platform.Binding(); target {
 	case "swift":
 		sources.Swift = m.swiftSource()
@@ -144,6 +145,12 @@ func (m *module) hasObjects() bool {
 
 func (m *module) hasCallbacks() bool {
 	return slices.ContainsFunc(m.values, func(v *value) bool { return v.callback })
+}
+
+func (m *module) hasAsyncCallbacks() bool {
+	return slices.ContainsFunc(m.values, func(v *value) bool {
+		return v.callback && slices.ContainsFunc(v.methods, func(f function) bool { return f.async })
+	})
 }
 
 func (f function) symbol() string {
@@ -338,8 +345,8 @@ func (m *module) signature(fn *types.Func, async, reverse bool) (function, error
 		param := sig.Params().At(i)
 		named, _ := types.Unalias(param.Type()).(*types.Named)
 		if named != nil && named.Obj().Name() == "Context" && named.Obj().Pkg().Path() == "context" {
-			if i != 0 || reverse {
-				return f, E.New("context.Context must be the first argument of a Go function or method")
+			if i != 0 {
+				return f, E.New("context.Context must be the first argument")
 			}
 			f.hasContext = true
 			continue
@@ -356,6 +363,12 @@ func (m *module) signature(fn *types.Func, async, reverse bool) (function, error
 	if n > 0 && types.Identical(results.At(n-1).Type(), types.Universe.Lookup("error").Type()) {
 		f.hasError = true
 		n--
+	}
+	if reverse && f.hasContext {
+		if !f.hasError {
+			return f, E.New("callback methods with context.Context require error as the last result")
+		}
+		f.async = true
 	}
 	if async && (!f.hasContext || !f.hasError) {
 		return f, E.New("//ffi:async requires context.Context as the first argument and error as the last result")

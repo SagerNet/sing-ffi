@@ -81,23 +81,113 @@ func ffi_%[1]s_callback_release(handle C.uint64_t) {
 	drop(uint64(handle))
 }
 
+func callbackError(failed int32, data []byte) error {
+	switch failed {
+	case 0:
+		return nil
+	case 2:
+		return context.Canceled
+	case 3:
+		return context.DeadlineExceeded
+	default:
+		return errors.New(string(data))
+	}
+}
+
 func (c *callback) call(method int, data []byte) (C.%[1]sResult, error) {
 	var out C.%[1]sResult
 	C.invoke(c.dispatch,c.user,C.int32_t(method),unsafe.Pointer(unsafe.SliceData(data)),C.size_t(len(data)),&out)
 	runtime.KeepAlive(c)
-	switch out.failed {
-	case 0:
-		return out,nil
-	case 2:
-		return out,context.Canceled
-	case 3:
-		return out,context.DeadlineExceeded
-	default:
-		message := string(unsafe.Slice((*byte)(out.data), int(out.size)))
-		return out,errors.New(message)
+	return out,callbackError(int32(out.failed),unsafe.Slice((*byte)(out.data),int(out.size)))
+}
+`, m.name)
+	if m.hasAsyncCallbacks() {
+		fmt.Fprintf(b, `
+type asyncCall struct {
+	done chan struct{}
+	data []byte
+	failed int32
+}
+
+var (
+	asyncMu sync.Mutex
+	nextCall uint64
+	asyncCalls = make(map[uint64]*asyncCall)
+)
+
+//export ffi_%[1]s_callback_complete
+func ffi_%[1]s_callback_complete(id C.uint64_t, data unsafe.Pointer, size C.size_t, failed C.int32_t) C.int32_t {
+	asyncMu.Lock()
+	call, ok := asyncCalls[uint64(id)]
+	if ok {
+		delete(asyncCalls, uint64(id))
+	}
+	asyncMu.Unlock()
+	if !ok {
+		return 0
+	}
+	if data != nil && size > 0 {
+		call.data = make([]byte, int(size))
+		copy(call.data, unsafe.Slice((*byte)(data), int(size)))
+	}
+	call.failed = int32(failed)
+	close(call.done)
+	return 1
+}
+
+func (c *callback) callAsync(ctx context.Context, method int, data []byte) ([]byte, error) {
+	defer runtime.KeepAlive(c)
+	call := &asyncCall{done: make(chan struct{})}
+	asyncMu.Lock()
+	nextCall++
+	id := nextCall
+	asyncCalls[id] = call
+	asyncMu.Unlock()
+	binary.LittleEndian.PutUint64(data, id)
+	var out C.%[1]sResult
+	C.invoke(c.dispatch, c.user, C.int32_t(method), unsafe.Pointer(unsafe.SliceData(data)), C.size_t(len(data)), &out)
+	if out.failed != 0 {
+		err := callbackError(int32(out.failed), unsafe.Slice((*byte)(out.data), int(out.size)))
+		if out.data != nil {
+			C.free(out.data)
+		}
+		asyncMu.Lock()
+		_, ok := asyncCalls[id]
+		delete(asyncCalls, id)
+		asyncMu.Unlock()
+		if ok {
+			return nil, err
+		}
+		<-call.done
+		return call.data, callbackError(call.failed, call.data)
+	}
+	if out.data != nil {
+		C.free(out.data)
+	}
+	select {
+	case <-call.done:
+		return call.data, callbackError(call.failed, call.data)
+	case <-ctx.Done():
+		asyncMu.Lock()
+		_, ok := asyncCalls[id]
+		delete(asyncCalls, id)
+		asyncMu.Unlock()
+		if !ok {
+			<-call.done
+			return call.data, callbackError(call.failed, call.data)
+		}
+		var cancelID [8]byte
+		binary.LittleEndian.PutUint64(cancelID[:], id)
+		var cancelOut C.%[1]sResult
+		C.invoke(c.dispatch, c.user, -2, unsafe.Pointer(&cancelID[0]), 8, &cancelOut)
+		if cancelOut.data != nil {
+			C.free(cancelOut.data)
+		}
+		return nil, ctx.Err()
 	}
 }
 `, m.name)
+	}
 	for _, v := range m.values {
 		if !v.callback {
 			continue
@@ -111,6 +201,9 @@ func (c *callback) call(method int, data []byte) (C.%[1]sResult, error) {
 
 func (v *value) goCallback(b *bytes.Buffer, index int, f function) {
 	var params, results, sizes []string
+	if f.hasContext {
+		params = append(params, "ctx context.Context")
+	}
 	for i, p := range f.params {
 		params = append(params, fmt.Sprintf("a%d %s", i, p.typ.goName))
 		sizes = append(sizes, fmt.Sprintf("size%d(a%d)", p.typ.id, i))
@@ -122,22 +215,43 @@ func (v *value) goCallback(b *bytes.Buffer, index int, f function) {
 		results = append(results, "err error")
 	}
 	fmt.Fprintf(b, "func (p proxy%d) %s(%s) (%s) {\n", v.id, f.name, strings.Join(params, ","), strings.Join(results, ","))
-	if len(sizes) != 0 {
-		fmt.Fprintf(b, "data := make([]byte,0,%s)\n", strings.Join(sizes, "+"))
-		for i, p := range f.params {
-			fmt.Fprintf(b, "data = write%d(data,a%d)\n", p.typ.id, i)
+	if f.async {
+		b.WriteString("if err=ctx.Err();err!=nil{return}\n")
+		if len(sizes) != 0 {
+			fmt.Fprintf(b, "data := make([]byte,8,8+%s)\n", strings.Join(sizes, "+"))
+			for i, p := range f.params {
+				fmt.Fprintf(b, "data = write%d(data,a%d)\n", p.typ.id, i)
+			}
+		} else {
+			b.WriteString("data := make([]byte,8)\n")
+		}
+		if f.result != nil {
+			fmt.Fprintf(b, "out,err := p.callback.callAsync(ctx,%d,data)\n", index)
+		} else {
+			fmt.Fprintf(b, "_,err = p.callback.callAsync(ctx,%d,data)\n", index)
 		}
 	} else {
-		b.WriteString("var data []byte\n")
+		if len(sizes) != 0 {
+			fmt.Fprintf(b, "data := make([]byte,0,%s)\n", strings.Join(sizes, "+"))
+			for i, p := range f.params {
+				fmt.Fprintf(b, "data = write%d(data,a%d)\n", p.typ.id, i)
+			}
+		} else {
+			b.WriteString("var data []byte\n")
+		}
+		if f.result != nil || f.hasError {
+			fmt.Fprintf(b, "out,err := p.callback.call(%d,data)\n", index)
+		} else {
+			fmt.Fprintf(b, "out,_ := p.callback.call(%d,data)\n", index)
+		}
+		b.WriteString("if out.data!=nil {defer C.free(out.data)}\n")
 	}
-	if f.result != nil || f.hasError {
-		fmt.Fprintf(b, "out,err := p.callback.call(%d,data)\n", index)
-	} else {
-		fmt.Fprintf(b, "out,_ := p.callback.call(%d,data)\n", index)
-	}
-	b.WriteString("if out.data!=nil {defer C.free(out.data)}\n")
 	if f.result != nil {
-		b.WriteString("if err==nil {r:=input(unsafe.Slice((*byte)(out.data),int(out.size)))\n")
+		if f.async {
+			b.WriteString("if err==nil {r:=input(out)\n")
+		} else {
+			b.WriteString("if err==nil {r:=input(unsafe.Slice((*byte)(out.data),int(out.size)))\n")
+		}
 		switch {
 		case f.result.object:
 			fmt.Fprintf(b, "value,_=drop(binary.LittleEndian.Uint64(r.take(8))).(%s)\n", f.result.goName)

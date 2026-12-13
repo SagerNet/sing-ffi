@@ -49,7 +49,8 @@ func BuildProject(ctx context.Context, dir, output string, src *bind.Sources, p 
 		return err
 	}
 	args := []string{"-language-version", "2.2", "-Xjdk-release=8", "-module-name", strings.ToLower(src.Name), "-d", filepath.Join(aar, "classes.jar")}
-	if src.Async {
+	coroutines := src.Async || src.AsyncCallbacks
+	if coroutines {
 		jar, err := jvm.CoroutinesJar()
 		if err != nil {
 			return err
@@ -123,7 +124,7 @@ func BuildProject(ctx context.Context, dir, output string, src *bind.Sources, p 
 		return nil
 	}
 	var extra string
-	if src.Async {
+	if coroutines {
 		extra = `
         <dependency>
             <groupId>org.jetbrains.kotlinx</groupId>

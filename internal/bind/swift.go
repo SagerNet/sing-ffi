@@ -145,12 +145,52 @@ private func _call(
 	}
 	b.WriteString("\nprivate struct _Input: ~Copyable {\n    var bytes: [UInt8] = []\n")
 	if m.hasCallbacks() {
-		fmt.Fprintf(&b, `    private var registrations: [UInt64] = []
-
+		b.WriteString("    private var registrations: [UInt64] = []\n")
+		if m.hasAsyncCallbacks() && m.hasObjects() {
+			b.WriteString("    private var objects: [UInt64] = []\n")
+		}
+		fmt.Fprintf(&b, `
     deinit {
         for token in registrations { ffi_%s_callback_release(token) }
+`, m.name)
+		if m.hasAsyncCallbacks() && m.hasObjects() {
+			fmt.Fprintf(&b, "        for handle in objects { ffi_%s_object_release(handle) }\n", m.name)
+		}
+		fmt.Fprintf(&b, `    }
+
+    mutating func fail(_ error: any Error) -> Int32 {
+        bytes = Array(error.localizedDescription.utf8)
+        if error is CancellationError {
+            return 2
+        }
+        if let error = error as? %[1]sError, error.isDeadlineExceeded {
+            return 3
+        }
+        return 1
     }
 `, m.name)
+		if m.hasAsyncCallbacks() && m.hasObjects() {
+			b.WriteString(`
+    mutating func retainObject(_ handle: UInt64) {
+        if handle != 0 { objects.append(handle) }
+        integer(handle)
+    }
+`)
+		}
+		if m.hasAsyncCallbacks() {
+			fmt.Fprintf(&b, `
+    mutating func complete(_ id: UInt64, failed: Int32 = 0) {
+        let accepted = bytes.withUnsafeMutableBytes { buffer in
+            ffi_%s_callback_complete(id, buffer.isEmpty ? nil : buffer.baseAddress, buffer.count, failed)
+        }
+        if failed == 0 && accepted != 0 {
+            registrations.removeAll()
+`, m.name)
+			if m.hasObjects() {
+				b.WriteString("            objects.removeAll()\n")
+			}
+			b.WriteString("        }\n    }\n")
+		}
 	}
 	b.WriteString(`
     mutating func integer<T: FixedWidthInteger>(_ n: T) {
@@ -159,7 +199,7 @@ private func _call(
 `)
 	for _, v := range m.values {
 		if v.input {
-			v.swiftWrite(&b, m.name)
+			v.swiftWrite(&b, m)
 		}
 	}
 	b.WriteString(`}
@@ -217,7 +257,7 @@ func (v *value) swiftWriteCall(arg string) string {
 	return fmt.Sprintf("%swrite%d(%s)", prefix, v.id, arg)
 }
 
-func (v *value) swiftWrite(b *bytes.Buffer, module string) {
+func (v *value) swiftWrite(b *bytes.Buffer, m *module) {
 	fmt.Fprintf(b, "\n    mutating func write%d(_ value: %s", v.id, v.swiftType())
 	if v.callback {
 		b.WriteString(", transfer: Bool = false")
@@ -231,14 +271,14 @@ func (v *value) swiftWrite(b *bytes.Buffer, module string) {
 	case v.object:
 		b.WriteString("        integer(value?._handle ?? 0)\n")
 	case v.callback:
-		v.swiftCallback(b, module)
+		v.swiftCallback(b, m)
 	case v.byteSlice:
 		b.WriteString("        integer(UInt64(value.count))\n        bytes.append(contentsOf: value)\n")
 	case v.element != nil:
 		if v.length < 0 {
 			b.WriteString("        integer(UInt64(value.count))\n")
 		} else {
-			fmt.Fprintf(b, "        guard value.count == %d else { throw %sError(message: \"expected %d elements\") }\n", v.length, module, v.length)
+			fmt.Fprintf(b, "        guard value.count == %d else { throw %sError(message: \"expected %d elements\") }\n", v.length, m.name, v.length)
 		}
 		fmt.Fprintf(b, "        for item in value { %s }\n", v.element.swiftWriteCall("item"))
 	case v.kind == types.Invalid:

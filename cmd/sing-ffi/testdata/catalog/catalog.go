@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 
 	E "github.com/sagernet/sing/common/exceptions"
+
+	"golang.org/x/sync/errgroup"
 )
 
 type Group struct {
@@ -188,4 +190,36 @@ type Preferences struct {
 
 func (s *Store) Apply(prefs *Preferences) {
 	s.Label = prefs.Label
+}
+
+type Resolver interface {
+	Resolve(ctx context.Context, title string) (string, error)
+	Hold(ctx context.Context) error
+}
+
+//ffi:async
+func ResolveAll(ctx context.Context, resolver Resolver, titles []string) ([]string, error) {
+	results := make([]string, len(titles))
+	g, ctx := errgroup.WithContext(ctx)
+	for i, title := range titles {
+		g.Go(func() error {
+			resolved, err := resolver.Resolve(ctx, title)
+			if err != nil {
+				return err
+			}
+			results[i] = resolved
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+//ffi:async
+func Hold(ctx context.Context, resolver Resolver) error {
+	waiting.Add(1)
+	defer waiting.Add(-1)
+	return resolver.Hold(ctx)
 }

@@ -102,6 +102,79 @@ if (await alias.RefreshAsync(new("another", [sample])) != "another:7" ||
     formatter.LastTitle != "another:7" || alias.Groups().Length != 2)
     throw new Exception("Lost the shared store or callback");
 
+string[] titles = Enumerable.Range(0, 8).Select(i => $"{groups[0].Title} #{i}").ToArray();
+var syncResolver = new SyncResolver();
+var syncResolved = await Api.ResolveAllAsync(syncResolver, titles).WaitAsync(TimeSpan.FromSeconds(5));
+if (!syncResolved.SequenceEqual(titles.Select(t => $"[{t}]")))
+    throw new Exception("Invalid sync async-callback result");
+await Api.HoldAsync(syncResolver).WaitAsync(TimeSpan.FromSeconds(5));
+
+try
+{
+    await Api.ResolveAllAsync(syncResolver, [""]).WaitAsync(TimeSpan.FromSeconds(5));
+    throw new Exception("Expected a synchronous callback error");
+}
+catch (GoException e) when (e.Message == "sync resolve failed") { }
+
+try
+{
+    await Api.ResolveAllAsync(syncResolver, ["fault"]).WaitAsync(TimeSpan.FromSeconds(5));
+    throw new Exception("Expected a faulted callback task error");
+}
+catch (GoException e) when (e.Message == "faulted resolve") { }
+
+using var uncanceled = new CancellationTokenSource();
+try
+{
+    await Api.ResolveAllAsync(syncResolver, ["cancel"], uncanceled.Token).WaitAsync(TimeSpan.FromSeconds(5));
+    throw new Exception("Expected a canceled callback task");
+}
+catch (OperationCanceledException e) when (e.CancellationToken != uncanceled.Token) { }
+
+var resolver = new Resolver(titles.Length);
+var resolved = await Api.ResolveAllAsync(resolver, titles).WaitAsync(TimeSpan.FromSeconds(5));
+if (!resolved.SequenceEqual(titles.Select(t => $"[{t}]")))
+    throw new Exception("Invalid async callback result");
+
+try
+{
+    await Api.ResolveAllAsync(resolver, [""]).WaitAsync(TimeSpan.FromSeconds(5));
+    throw new Exception("Expected an async callback error");
+}
+catch (GoException e) when (e.Message == "resolve failed") { }
+
+await Api.HoldAsync(resolver).WaitAsync(TimeSpan.FromSeconds(5));
+
+var blocking = new Resolver(1, block: true);
+using var cancelHold = new CancellationTokenSource();
+var held = Api.HoldAsync(blocking, cancelHold.Token);
+await blocking.Started.WaitAsync(TimeSpan.FromSeconds(5));
+cancelHold.Cancel();
+try
+{
+    await held.WaitAsync(TimeSpan.FromSeconds(5));
+    throw new Exception("Expected async callback cancellation");
+}
+catch (OperationCanceledException e) when (e.CancellationToken == cancelHold.Token) { }
+await blocking.Cancelled.WaitAsync(TimeSpan.FromSeconds(5));
+if (Api.Waiting() || !held.IsCanceled)
+    throw new Exception("Async callback cancellation did not propagate");
+
+var syncBlocking = new SyncBlockingResolver();
+using var cancelSyncHold = new CancellationTokenSource();
+var syncHeld = Api.HoldAsync(syncBlocking, cancelSyncHold.Token);
+await syncBlocking.Started.WaitAsync(TimeSpan.FromSeconds(5));
+cancelSyncHold.Cancel();
+try
+{
+    await syncHeld.WaitAsync(TimeSpan.FromSeconds(5));
+    throw new Exception("Expected synchronous async-callback cancellation");
+}
+catch (OperationCanceledException e) when (e.CancellationToken == cancelSyncHold.Token) { }
+await syncBlocking.Cancelled.WaitAsync(TimeSpan.FromSeconds(5));
+if (Api.Waiting() || !syncHeld.IsCanceled)
+    throw new Exception("Synchronous async-callback cancellation did not propagate");
+
 sealed class Formatter : IFormatter
 {
     public string? LastTitle { get; private set; }
@@ -124,4 +197,86 @@ sealed class Selection(Store store, IFormatter formatter) : ISelection
     }
 
     public IFormatter Formatter() => formatter;
+}
+
+sealed class SyncResolver : IResolver
+{
+    public Task<string> ResolveAsync(string title, CancellationToken cancellationToken)
+    {
+        if (title.Length == 0)
+            throw new InvalidOperationException("sync resolve failed");
+        if (title == "fault")
+            return Task.FromException<string>(new InvalidOperationException("faulted resolve"));
+        if (title == "cancel")
+            return Task.FromCanceled<string>(new CancellationToken(true));
+        return Task.FromResult($"[{title}]");
+    }
+
+    public Task HoldAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+
+sealed class SyncBlockingResolver : IResolver
+{
+    private readonly TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public Task Started => started.Task;
+    public Task Cancelled => cancelled.Task;
+
+    public Task<string> ResolveAsync(string title, CancellationToken cancellationToken) =>
+        Task.FromResult($"[{title}]");
+
+    public Task HoldAsync(CancellationToken cancellationToken)
+    {
+        started.TrySetResult();
+        if (!cancellationToken.WaitHandle.WaitOne(TimeSpan.FromSeconds(5)))
+            throw new TimeoutException("Missed synchronous cancellation");
+        cancelled.TrySetResult();
+        return Task.FromCanceled(cancellationToken);
+    }
+}
+
+sealed class Resolver(int barrier, bool block = false) : IResolver
+{
+    private int remaining = barrier;
+    private readonly TaskCompletionSource gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public Task Started => started.Task;
+    public Task Cancelled => cancelled.Task;
+
+    public async Task<string> ResolveAsync(string title, CancellationToken cancellationToken)
+    {
+        if (title.Length == 0)
+        {
+            await Task.Delay(1, cancellationToken);
+            throw new InvalidOperationException("resolve failed");
+        }
+        if (Interlocked.Decrement(ref remaining) == 0)
+            gate.TrySetResult();
+        else
+            await gate.Task.WaitAsync(cancellationToken);
+        return $"[{title}]";
+    }
+
+    public async Task HoldAsync(CancellationToken cancellationToken)
+    {
+        if (!block)
+        {
+            await Task.Delay(1, cancellationToken);
+            return;
+        }
+        started.TrySetResult();
+        try
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            throw new Exception("Missed cancellation");
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            cancelled.TrySetResult();
+            throw;
+        }
+    }
 }

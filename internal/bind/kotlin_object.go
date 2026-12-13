@@ -142,7 +142,12 @@ func (v *value) kotlinCallback(b *bytes.Buffer) {
 		if f.hasError {
 			b.WriteString("    @Throws(Exception::class)\n")
 		}
-		fmt.Fprintf(b, "    fun %s(%s)", f.kotlinMemberName(), signature)
+		if f.async {
+			b.WriteString("    suspend ")
+		} else {
+			b.WriteString("    ")
+		}
+		fmt.Fprintf(b, "fun %s(%s)", f.kotlinMemberName(), signature)
 		if f.result != nil {
 			fmt.Fprintf(b, ": %s", f.result.kotlinType())
 			if f.result.callback {
@@ -157,9 +162,48 @@ private fun _dispatch%d(target: %s): _Callback = _callback { method, input ->
     when (method) {
 `, v.id, v.name)
 	for i, f := range v.methods {
+		fmt.Fprintf(b, "        %d -> {\n", i)
+		if f.async {
+			b.WriteString("            val id = input.long\n")
+			args := make([]string, len(f.params))
+			for j, p := range f.params {
+				name := fmt.Sprintf("arg%d", j)
+				fmt.Fprintf(b, "            val %s = input.read%d()\n", name, p.typ.id)
+				args[j] = name
+			}
+			call := "target." + f.kotlinMemberName() + "(" + strings.Join(args, ", ") + ")"
+			b.WriteString("            Native.startCallback(id) {\n")
+			switch {
+			case f.result == nil:
+				fmt.Fprintf(b, "                %s\n                Native.completeCallback(id, null, 0)\n", call)
+			case f.result.object || f.result.callback:
+				transfer, release := "value?._handle?.retain()", "releaseObject"
+				if f.result.callback {
+					transfer = fmt.Sprintf("value?.let { Native.createCallback(_dispatch%d(it)) }", f.result.id)
+					release = "releaseCallback"
+				}
+				fmt.Fprintf(b, `                val value = %s
+                val handle = %s ?: 0L
+                var accepted = false
+                try {
+                    val output = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(handle).array()
+                    accepted = Native.completeCallback(id, output, 0)
+                } finally {
+                    if (!accepted && handle != 0L) Native.%s(handle)
+                }
+`, call, transfer, release)
+			default:
+				fmt.Fprintf(b, `                val value = %s
+                val output = _Input()
+                output.write%d(value)
+                Native.completeCallback(id, output.bytes(), 0)
+`, call, f.result.id)
+			}
+			b.WriteString("            }\n            byteArrayOf(0)\n        }\n")
+			continue
+		}
 		args := common.Map(f.params, func(p field) string { return fmt.Sprintf("input.read%d()", p.typ.id) })
 		call := "target." + f.kotlinMemberName() + "(" + strings.Join(args, ", ") + ")"
-		fmt.Fprintf(b, "        %d -> {\n", i)
 		switch {
 		case f.result == nil:
 			fmt.Fprintf(b, "            %s\n            byteArrayOf(0)\n", call)

@@ -3,6 +3,7 @@ package bind
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/sagernet/sing/common"
@@ -116,9 +117,12 @@ const csharpCallbacks = `    internal readonly ref struct _Registration
 
     private static _Native.Result Transfer(ulong id) => Reply(new ReadOnlySpan<byte>(&id, sizeof(ulong)));
 
+    private static int ErrorStatus(Exception error) =>
+        error switch { OperationCanceledException => 2, TimeoutException => 3, _ => 1 };
+
     private static _Native.Result Failure(Exception error)
     {
-        int status = error switch { OperationCanceledException => 2, TimeoutException => 3, _ => 1 };
+        int status = ErrorStatus(error);
         try
         {
             return Reply(Encoding.UTF8.GetBytes(error.Message), status);
@@ -131,11 +135,145 @@ const csharpCallbacks = `    internal readonly ref struct _Registration
 
 `
 
+const csharpAsyncCallbacks = `    private sealed class _PendingCallback
+    {
+        private readonly CancellationTokenSource source = new();
+        private int active = 1;
+
+        internal CancellationToken Token => source.Token;
+
+        internal void Cancel()
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref active);
+                if (current == 0) return;
+                if (Interlocked.CompareExchange(ref active, current + 1, current) == current) break;
+            }
+            try
+            {
+                source.Cancel();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                Release();
+            }
+        }
+
+        internal void Release()
+        {
+            if (Interlocked.Decrement(ref active) == 0)
+                source.Dispose();
+        }
+    }
+
+    private static readonly ConcurrentDictionary<ulong, _PendingCallback> _PendingCallbacks = new();
+
+    private static void CancelCallback(ulong id)
+    {
+        if (_PendingCallbacks.TryRemove(id, out var pending))
+            pending.Cancel();
+    }
+
+    private static void CompleteFailure(ulong id, Exception error)
+    {
+        int status = ErrorStatus(error);
+        byte[] message = [];
+        try
+        {
+            if (error.Message is { Length: > 0 } text)
+                message = Encoding.UTF8.GetBytes(text);
+        }
+        catch
+        {
+        }
+        fixed (byte* data = message)
+            _Native.CompleteCallback(id, data, (nuint)message.Length, status);
+    }
+
+    private static void StartCallback(ulong id, Func<CancellationToken, Task> start, Action<ulong, Task>? complete = null)
+    {
+        var pending = new _PendingCallback();
+        _PendingCallbacks[id] = pending;
+        try
+        {
+            ThreadPool.UnsafeQueueUserWorkItem(static state =>
+            {
+                var (callId, callPending, callStart, callComplete) = state;
+                Task task;
+                try
+                {
+                    callPending.Token.ThrowIfCancellationRequested();
+                    task = callStart(callPending.Token) ?? throw new InvalidOperationException("Callback returned null task");
+                    if (!task.IsCompleted)
+                    {
+                        _ = task.ContinueWith(
+                            static (completed, continuationState) =>
+                            {
+                                var (finishId, finishPending, finishComplete) = ((ulong, _PendingCallback, Action<ulong, Task>?))continuationState!;
+                                FinishCallback(finishId, finishPending, completed, finishComplete);
+                            },
+                            (callId, callPending, callComplete),
+                            CancellationToken.None,
+                            TaskContinuationOptions.None,
+                            TaskScheduler.Default);
+                        return;
+                    }
+                }
+                catch (Exception error)
+                {
+                    task = Task.FromException(error);
+                }
+                FinishCallback(callId, callPending, task, callComplete);
+            }, (id, pending, start, complete), preferLocal: false);
+        }
+        catch
+        {
+            _PendingCallbacks.TryRemove(id, out _);
+            pending.Release();
+            throw;
+        }
+    }
+
+    private static void FinishCallback(ulong id, _PendingCallback pending, Task task, Action<ulong, Task>? complete)
+    {
+        _PendingCallbacks.TryRemove(id, out _);
+        pending.Release();
+        try
+        {
+            task.GetAwaiter().GetResult();
+            if (complete is not null)
+                complete(id, task);
+            else
+                _Native.CompleteCallback(id, null, 0, 0);
+        }
+        catch (Exception error)
+        {
+            CompleteFailure(id, error);
+        }
+    }
+
+`
+
 func (v *value) csharpDispatch(b *bytes.Buffer) {
+	hasAsync := slices.ContainsFunc(v.methods, func(f function) bool { return f.async })
 	fmt.Fprintf(b, `    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     internal static void _Dispatch%d(nint user, int method, byte* data, nuint size, _Native.Result* result)
     {
-        var handle = GCHandle.FromIntPtr(user);
+`, v.id)
+	if hasAsync {
+		b.WriteString(`        if (method == -2)
+        {
+            if (data != null && size >= sizeof(ulong))
+                CancelCallback(MemoryMarshal.Read<ulong>(new ReadOnlySpan<byte>(data, sizeof(ulong))));
+            return;
+        }
+`)
+	}
+	fmt.Fprintf(b, `        var handle = GCHandle.FromIntPtr(user);
         if (method == -1)
         {
             handle.Free();
@@ -147,11 +285,61 @@ func (v *value) csharpDispatch(b *bytes.Buffer) {
             var input = new _Output(new(data, size));
             switch (method)
             {
-`, v.id, v.csharpType())
+`, v.csharpType())
 	for i, method := range v.methods {
-		args := common.Map(method.params, func(p field) string { return fmt.Sprintf("input.Read%d()", p.typ.id) })
-		call := fmt.Sprintf("target.%s(%s)", method.name, strings.Join(args, ", "))
 		fmt.Fprintf(b, "                case %d:\n", i)
+		if method.async {
+			b.WriteString("                {\n                    ulong id = input.ReadId();\n")
+			var args []string
+			for j, p := range method.params {
+				fmt.Fprintf(b, "                    var a%d = input.Read%d();\n", j, p.typ.id)
+				args = append(args, fmt.Sprintf("a%d", j))
+			}
+			args = append(args, "token")
+			call := fmt.Sprintf("token => target.%s(%s)", method.csharpName(), strings.Join(args, ", "))
+			switch {
+			case method.result == nil:
+				fmt.Fprintf(b, "                    StartCallback(id, %s);\n                    return;\n                }\n", call)
+			case method.result.object:
+				fmt.Fprintf(b, `                    StartCallback(id, %s, static (callId, completed) =>
+                    {
+                        var value = ((%s)completed).Result;
+                        ulong transfer;
+                        using (var lease = new _Lease(value?._Handle))
+                            transfer = lease.Id == 0 ? 0 : _Native.RetainObject(lease.Id);
+                        if (_Native.CompleteCallback(callId, (byte*)&transfer, sizeof(ulong), 0) == 0 && transfer != 0)
+                            _Native.ReleaseObject(transfer);
+                    });
+                    return;
+                }
+`, call, method.csharpResult())
+			case method.result.callback:
+				fmt.Fprintf(b, `                    StartCallback(id, %s, static (callId, completed) =>
+                    {
+                        var value = ((%s)completed).Result;
+                        ulong transfer = value is null ? 0 : new _Registration(value, &_Dispatch%d).Id;
+                        if (_Native.CompleteCallback(callId, (byte*)&transfer, sizeof(ulong), 0) == 0 && transfer != 0)
+                            _Native.ReleaseCallback(transfer);
+                    });
+                    return;
+                }
+`, call, method.csharpResult(), method.result.id)
+			default:
+				fmt.Fprintf(b, `                    StartCallback(id, %s, static (callId, completed) =>
+                    {
+                        var output = new _Input();
+                        output.Write%d(((%s)completed).Result);
+                        fixed (byte* payload = output.Bytes)
+                            _Native.CompleteCallback(callId, payload, (nuint)output.Bytes.Length, 0);
+                    });
+                    return;
+                }
+`, call, method.result.id, method.csharpResult())
+			}
+			continue
+		}
+		args := common.Map(method.params, func(p field) string { return fmt.Sprintf("input.Read%d()", p.typ.id) })
+		call := fmt.Sprintf("target.%s(%s)", method.csharpName(), strings.Join(args, ", "))
 		switch {
 		case method.result == nil:
 			fmt.Fprintf(b, "                    %s;\n                    return;\n", call)

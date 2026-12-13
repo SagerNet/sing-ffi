@@ -33,6 +33,9 @@ uint64_t ffi_%[1]s_callback_create(uintptr_t user, %[1]sDispatch dispatch);
 void ffi_%[1]s_callback_release(uint64_t handle);
 `, m.name)
 	}
+	if m.hasAsyncCallbacks() {
+		fmt.Fprintf(&b, "int32_t ffi_%s_callback_complete(uint64_t id, void *data, size_t size, int32_t failed);\n", m.name)
+	}
 	if m.hasContext() {
 		fmt.Fprintf(&b, `uint64_t ffi_%[1]s_context_create(void);
 void ffi_%[1]s_context_cancel(uint64_t handle);
