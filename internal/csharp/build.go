@@ -117,6 +117,7 @@ const projectHeader = `<Project Sdk="Microsoft.NET.Sdk">
 func projectFile(p project.Platform, targets []target) []byte {
 	var b bytes.Buffer
 	b.WriteString(projectHeader)
+	b.WriteString("    <AssemblyName>$(MSBuildProjectName).Bindings</AssemblyName>\n")
 	if p.PackageID != "" {
 		fmt.Fprintf(&b, "    <PackageId>%s</PackageId>\n", p.PackageID)
 	}

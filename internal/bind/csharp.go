@@ -88,7 +88,7 @@ public sealed class GoContext : SafeHandle
 	fmt.Fprintf(&b, `
 internal static unsafe partial class _Native
 {
-    private const string Library = "%[1]sNative";
+    private const string Library = "%[1]s";
 
     [StructLayout(LayoutKind.Sequential)]
     internal readonly struct Result(byte* data, nuint size, int failed = 0) : IDisposable

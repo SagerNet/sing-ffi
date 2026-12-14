@@ -34,11 +34,11 @@ func targetsFor(p project.Platform, module string) ([]target, error) {
 			if runtime.GOOS != "darwin" {
 				return nil, E.New("building ", name, " requires macOS")
 			}
-			goos, platform, file = "darwin", "osx", "lib"+module+"Native.dylib"
+			goos, platform, file = "darwin", "osx", "lib"+module+".dylib"
 		case "linux":
-			platform, file = "linux", "lib"+module+"Native.so"
+			platform, file = "linux", "lib"+module+".so"
 		case "windows":
-			platform, file = "win", module+"Native.dll"
+			platform, file = "win", module+".dll"
 		}
 		if cpu == "" || platform == "" {
 			return nil, E.New("unsupported .NET target ", name)
