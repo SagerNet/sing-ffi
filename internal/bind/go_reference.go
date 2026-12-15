@@ -201,7 +201,7 @@ func (c *callback) callAsync(ctx context.Context, method int, data []byte) ([]by
 
 func (v *value) goCallback(b *bytes.Buffer, index int, f function) {
 	var params, results, sizes []string
-	if f.hasContext {
+	if f.async {
 		params = append(params, "ctx context.Context")
 	}
 	for i, p := range f.params {

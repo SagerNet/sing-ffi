@@ -82,11 +82,15 @@ func (m *module) kotlinResources(b *bytes.Buffer) {
 	b.WriteString("    }\n")
 }
 
-func (f function) kotlinMemberName() string {
+func (f function) kotlinMemberName(closeable bool) string {
 	name := kotlinName(f.name)
 	if len(f.params) == 0 || name == "wait" {
 		switch name {
-		case "close", "hashCode", "toString", "getClass", "notify", "notifyAll", "wait", "finalize", "clone":
+		case "close":
+			if closeable {
+				return "go" + f.name
+			}
+		case "hashCode", "toString", "getClass", "notify", "notifyAll", "wait", "finalize", "clone":
 			return "go" + f.name
 		}
 	}
@@ -147,7 +151,7 @@ func (v *value) kotlinCallback(b *bytes.Buffer) {
 		} else {
 			b.WriteString("    ")
 		}
-		fmt.Fprintf(b, "fun %s(%s)", f.kotlinMemberName(), signature)
+		fmt.Fprintf(b, "fun %s(%s)", f.kotlinMemberName(false), signature)
 		if f.result != nil {
 			fmt.Fprintf(b, ": %s", f.result.kotlinType())
 			if f.result.callback {
@@ -171,7 +175,7 @@ private fun _dispatch%d(target: %s): _Callback = _callback { method, input ->
 				fmt.Fprintf(b, "            val %s = input.read%d()\n", name, p.typ.id)
 				args[j] = name
 			}
-			call := "target." + f.kotlinMemberName() + "(" + strings.Join(args, ", ") + ")"
+			call := "target." + f.kotlinMemberName(false) + "(" + strings.Join(args, ", ") + ")"
 			b.WriteString("            Native.startCallback(id) {\n")
 			switch {
 			case f.result == nil:
@@ -203,7 +207,7 @@ private fun _dispatch%d(target: %s): _Callback = _callback { method, input ->
 			continue
 		}
 		args := common.Map(f.params, func(p field) string { return fmt.Sprintf("input.read%d()", p.typ.id) })
-		call := "target." + f.kotlinMemberName() + "(" + strings.Join(args, ", ") + ")"
+		call := "target." + f.kotlinMemberName(false) + "(" + strings.Join(args, ", ") + ")"
 		switch {
 		case f.result == nil:
 			fmt.Fprintf(b, "            %s\n            byteArrayOf(0)\n", call)

@@ -85,18 +85,37 @@ func (j *Job) BuildMode() string {
 }
 
 type Build struct {
-	Target     string   `json:"target"`
+	Target     Target   `json:"target"`
 	CgoLDFLAGS []string `json:"-"`
 	Flags
 }
 
-func (m Match) matches(target string, debug bool) bool {
-	os, _, _ := strings.Cut(target, "/")
-	arch := target[strings.LastIndexByte(target, '/')+1:]
-	simulator := strings.Contains(target, "/simulator/")
-	return (m.OS == "" || m.OS == os) &&
-		(m.Arch == "" || m.Arch == arch) &&
-		(m.Simulator == nil || *m.Simulator == simulator) &&
+type Target struct {
+	OS        string
+	Arch      string
+	Simulator bool
+}
+
+func (t Target) String() string {
+	if t.Simulator {
+		return t.OS + "/simulator/" + t.Arch
+	}
+	return t.OS + "/" + t.Arch
+}
+
+func (t Target) MarshalText() ([]byte, error) {
+	return []byte(t.String()), nil
+}
+
+func (t Target) within(filter string) bool {
+	name := t.String()
+	return name == filter || strings.HasPrefix(name, filter+"/")
+}
+
+func (m Match) matches(target Target, debug bool) bool {
+	return (m.OS == "" || m.OS == target.OS) &&
+		(m.Arch == "" || m.Arch == target.Arch) &&
+		(m.Simulator == nil || *m.Simulator == target.Simulator) &&
 		(m.Debug == nil || *m.Debug == debug)
 }
 

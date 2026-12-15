@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -22,10 +23,20 @@ var (
 	variable   = regexp.MustCompile(`\$\{([a-zA-Z_][a-zA-Z0-9_]*)\}`)
 )
 
-func Load(path, platform string, debug bool, values []string) ([]Job, error) {
+type Options struct {
+	Platform  string
+	Target    string
+	Debug     bool
+	Variables []string
+}
+
+func Load(path string, options Options) ([]Job, error) {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
+	}
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		path = filepath.Join(path, "ffi.json")
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -44,7 +55,7 @@ func Load(path, platform string, debug bool, values []string) ([]Job, error) {
 	if header.Variables == nil {
 		header.Variables = make(map[string]string)
 	}
-	for _, item := range values {
+	for _, item := range options.Variables {
 		key, value, ok := strings.Cut(item, "=")
 		if !ok || !identifier.MatchString(key) {
 			return nil, E.New("expected --set NAME=value")
@@ -74,37 +85,41 @@ func Load(path, platform string, debug bool, values []string) ([]Job, error) {
 			return nil, E.New("duplicate platform id ", p.ID)
 		}
 		ids[p.ID] = true
-		if platform != "" && platform != p.Type && platform != p.ID {
+		if options.Platform != "" && options.Platform != p.Type && options.Platform != p.ID {
 			continue
 		}
 		if p.Output != "" {
 			p.Output = abs(root, p.Output)
 		}
-		j, err := c.Job(p, debug)
+		j, err := c.job(p, options.Debug)
 		if err != nil {
 			return nil, E.Cause(err, p.ID)
+		}
+		if options.Target != "" {
+			j.Builds = common.Filter(j.Builds, func(b Build) bool { return b.Target.within(options.Target) })
+			if len(j.Builds) == 0 {
+				continue
+			}
 		}
 		jobs = append(jobs, j)
 	}
 	if len(jobs) == 0 {
-		return nil, E.New("no matching platforms in ", path)
+		return nil, E.New("no matching platforms or targets in ", path)
 	}
 	return jobs, nil
 }
 
-func (c Project) Job(p Platform, debug bool) (Job, error) {
+func (c Project) job(p Platform, debug bool) (Job, error) {
 	if !moduleName.MatchString(c.Name) {
 		return Job{}, E.New("invalid module name ", c.Name)
 	}
-	if err := p.prepare(c.Name); err != nil {
+	targets, err := p.prepare(c.Name)
+	if err != nil {
 		return Job{}, err
 	}
 	j := Job{Exclude: c.Exclude, Name: c.Name, Dir: c.Package, Platform: p}
 	var goVersion string
-	for _, target := range p.Targets {
-		if p.Type == "android" {
-			target = "android/" + target
-		}
+	for _, target := range targets {
 		flags := c.Build
 		flags.Tags = slices.Clone(flags.Tags)
 		flags.apply(p.Changes)
@@ -115,7 +130,7 @@ func (c Project) Job(p Platform, debug bool) (Job, error) {
 				}
 			}
 		}
-		osName, _, _ := strings.Cut(target, "/")
+		osName := target.OS
 		if osName == "macos" && p.Type == "apple" {
 			if goVersion == "" {
 				cmd := exec.Command("go", "env", "GOVERSION")
@@ -133,11 +148,12 @@ func (c Project) Job(p Platform, debug bool) (Job, error) {
 		if osName == "macos" || osName == "tvos" {
 			flags.apply(Changes{TagsAppend: []string{osName}})
 		}
-		if strings.Contains(target, "/simulator/") {
+		if target.Simulator {
 			flags.apply(Changes{TagsAppend: []string{osName + "simulator"}})
 		}
 		j.Builds = append(j.Builds, Build{Target: target, Flags: flags})
 	}
+	j.Platform.Targets = nil
 	j.Platform.Changes = Changes{}
 	j.Platform.Overrides = nil
 
@@ -179,31 +195,31 @@ func abs(root, path string) string {
 	return filepath.Join(root, path)
 }
 
-func (p *Platform) prepare(name string) error {
+func (p *Platform) prepare(name string) ([]Target, error) {
 	if p.Output == "" {
-		return E.New("missing output path")
+		return nil, E.New("missing output path")
 	}
-	host := runtime.GOOS
-	if host == "darwin" {
-		host = "macos"
+	host := Target{OS: runtime.GOOS, Arch: runtime.GOARCH}
+	if host.OS == "darwin" {
+		host.OS = "macos"
 	}
-	defaultTargets := []string{host + "/" + runtime.GOARCH}
+	defaultTargets := []string{host.String()}
 	switch p.Type {
 	case "android", "kotlin":
 		p.JavaPackage = cmp.Or(p.JavaPackage, "ffi."+strings.ToLower(name))
 		p.LibName = cmp.Or(p.LibName, name)
 		if !moduleName.MatchString(p.LibName) {
-			return E.New("invalid lib_name ", p.LibName)
+			return nil, E.New("invalid lib_name ", p.LibName)
 		}
 		for part := range strings.SplitSeq(p.JavaPackage, ".") {
 			if !identifier.MatchString(part) {
-				return E.New("invalid java_package ", p.JavaPackage)
+				return nil, E.New("invalid java_package ", p.JavaPackage)
 			}
 		}
 		if p.Type == "kotlin" {
 			p.Format = cmp.Or(p.Format, "jvm")
-			if p.Format != "jvm" || len(p.Targets) > 0 && !slices.Equal(p.Targets, defaultTargets) {
-				return E.New("Kotlin/JVM requires the current host")
+			if p.Format != "jvm" {
+				return nil, E.New("expected jvm format")
 			}
 			break
 		}
@@ -215,12 +231,12 @@ func (p *Platform) prepare(name string) error {
 			p.ArtifactID = cmp.Or(p.ArtifactID, strings.ToLower(name))
 			p.Version = cmp.Or(p.Version, "0.0.0")
 		} else if p.Format != "aar" || !strings.HasSuffix(p.Output, ".aar") {
-			return E.New("expected Maven repository or .aar output")
+			return nil, E.New("expected Maven repository or .aar output")
 		}
 	case "apple":
 		p.Format = cmp.Or(p.Format, "swiftpm")
 		if p.Format != "swiftpm" {
-			return E.New("expected swiftpm format")
+			return nil, E.New("expected swiftpm format")
 		}
 		defaultTargets = []string{"macos/" + runtime.GOARCH}
 		p.IOSVersion = cmp.Or(p.IOSVersion, "15.0")
@@ -229,7 +245,7 @@ func (p *Platform) prepare(name string) error {
 	case "csharp":
 		p.Format = cmp.Or(p.Format, "project")
 		if !slices.Contains([]string{"project", "nuget"}, p.Format) {
-			return E.New("expected project or nuget format")
+			return nil, E.New("expected project or nuget format")
 		}
 		p.Namespace = cmp.Or(p.Namespace, name)
 		p.Entrypoint = cmp.Or(p.Entrypoint, "Api")
@@ -237,39 +253,54 @@ func (p *Platform) prepare(name string) error {
 		p.Version = cmp.Or(p.Version, "1.0.0")
 		for part := range strings.SplitSeq(p.Namespace, ".") {
 			if !identifier.MatchString(part) {
-				return E.New("invalid namespace ", p.Namespace)
+				return nil, E.New("invalid namespace ", p.Namespace)
 			}
 		}
 		if !identifier.MatchString(p.Entrypoint) {
-			return E.New("invalid entrypoint ", p.Entrypoint)
+			return nil, E.New("invalid entrypoint ", p.Entrypoint)
 		}
 	default:
-		return E.New("unknown platform type ", p.Type)
+		return nil, E.New("unknown platform type ", p.Type)
 	}
-	if len(p.Targets) == 0 {
-		p.Targets = defaultTargets
+	names := p.Targets
+	if len(names) == 0 {
+		names = defaultTargets
 	}
-	for i, t := range p.Targets {
-		if slices.Contains(p.Targets[:i], t) {
-			return E.New("duplicate target ", t)
+	targets := make([]Target, 0, len(names))
+	for _, name := range names {
+		target := Target{OS: "android", Arch: name}
+		if p.Type != "android" {
+			osName, arch, _ := strings.Cut(name, "/")
+			arch, simulator := strings.CutPrefix(arch, "simulator/")
+			target = Target{OS: osName, Arch: arch, Simulator: simulator}
 		}
-		if !validTarget(p.Type, t) {
-			return E.New("unsupported ", p.Type, " target ", t)
+		if !target.valid(p.Type, host) {
+			return nil, E.New("unsupported ", p.Type, " target ", name)
 		}
+		if slices.Contains(targets, target) {
+			return nil, E.New("duplicate target ", name)
+		}
+		targets = append(targets, target)
 	}
-	return nil
+	return targets, nil
 }
 
-func validTarget(kind, target string) bool {
+func (t Target) valid(kind string, host Target) bool {
+	desktop := t.Arch == "arm64" || t.Arch == "amd64"
 	switch kind {
 	case "android":
-		return slices.Contains([]string{"arm64", "amd64", "arm", "386"}, target)
+		return slices.Contains([]string{"arm64", "amd64", "arm", "386"}, t.Arch)
 	case "apple":
-		return slices.Contains([]string{"macos/arm64", "macos/amd64", "ios/arm64", "ios/simulator/arm64", "ios/simulator/amd64", "tvos/arm64", "tvos/simulator/arm64", "tvos/simulator/amd64"}, target)
+		switch t.OS {
+		case "macos":
+			return desktop && !t.Simulator
+		case "ios", "tvos":
+			return t.Arch == "arm64" || t.Simulator && t.Arch == "amd64"
+		}
+		return false
 	case "csharp":
-		platform, cpu, _ := strings.Cut(target, "/")
-		return slices.Contains([]string{"windows", "macos", "linux"}, platform) && (cpu == "arm64" || cpu == "amd64")
+		return slices.Contains([]string{"windows", "macos", "linux"}, t.OS) && desktop && !t.Simulator
 	default:
-		return true
+		return t == host
 	}
 }

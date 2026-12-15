@@ -14,18 +14,11 @@ import (
 
 func Inspect(ctx context.Context, job *project.Job, envs [][]string, h hash.Hash) error {
 	group, ctx := NewGroup(ctx, len(job.Builds))
-	format := `{{range .CgoLDFLAGS}}{{printf "\n\t%s" .}}{{end}}`
-	var keys [][sha256.Size]byte
-	if h != nil {
-		format = `{{.ImportPath}} {{.BuildID}} {{.Module}}` + format
-		keys = make([][sha256.Size]byte, len(job.Builds))
-	}
+	const format = `{{.ImportPath}} {{.BuildID}} {{.Module}}{{range .CgoLDFLAGS}}{{printf "\n\t%s" .}}{{end}}`
+	keys := make([][sha256.Size]byte, len(job.Builds))
 	for i, build := range job.Builds {
 		group.Go(func(procs string) error {
-			args := []string{"list", "-deps", "-buildmode=" + job.BuildMode(), "-f", format}
-			if h != nil {
-				args = append(args, "-export")
-			}
+			args := []string{"list", "-deps", "-export", "-buildmode=" + job.BuildMode(), "-f", format}
 			args = append(args, build.BuildFlags()...)
 			cmd := exec.CommandContext(ctx, "go", append(args, ".")...)
 			cmd.Dir = job.Dir
@@ -37,9 +30,7 @@ func Inspect(ctx context.Context, job *project.Job, envs [][]string, h hash.Hash
 			if err != nil {
 				return E.Cause(err, "check ", build.Target, ": ", stderr.String())
 			}
-			if h != nil {
-				keys[i] = sha256.Sum256(output)
-			}
+			keys[i] = sha256.Sum256(output)
 			var flags []string
 			for line := range strings.Lines(string(output)) {
 				if flag, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), "\t"); ok {

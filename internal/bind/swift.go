@@ -72,23 +72,6 @@ private func _check(_ result: %[1]sResult) throws {
 }
 `, m.name)
 	}
-	if slices.ContainsFunc(m.functions, func(f function) bool { return f.hasContext && !f.async }) {
-		fmt.Fprintf(&b, `
-public final class GoContext: Sendable {
-    fileprivate let handle = ffi_%[1]s_context_create()
-
-    public init() {}
-
-    public func cancel() {
-        ffi_%[1]s_context_cancel(handle)
-    }
-
-    deinit {
-        ffi_%[1]s_context_release(handle)
-    }
-}
-`, m.name)
-	}
 	if m.hasAsync() {
 		fmt.Fprintf(&b, `
 private final class _Completion {
@@ -336,9 +319,6 @@ func (v *value) swiftRead(b *bytes.Buffer) {
 
 func (f function) swiftSignature(b *bytes.Buffer, callback bool) []string {
 	var params, args []string
-	if f.hasContext && !f.async {
-		params = append(params, "_ _context: GoContext")
-	}
 	for i, p := range f.params {
 		name := swiftName(p.name)
 		if name == "" || name == "_" {
@@ -418,17 +398,9 @@ func (f function) swiftBody(b *bytes.Buffer, module string, args []string) {
 			b.WriteString("    }\n")
 		}
 	} else {
-		var call, handle string
-		if f.hasContext {
-			handle = "_context.handle, "
-		}
+		call := symbol + "(nil, 0)"
 		if hasInput {
-			call = "_input.bytes.withUnsafeMutableBytes { " + symbol + "(" + handle + "$0.baseAddress, $0.count) }"
-		} else {
-			call = symbol + "(" + handle + "nil, 0)"
-		}
-		if f.hasContext {
-			call = "withExtendedLifetime(_context) { " + call + " }"
+			call = "_input.bytes.withUnsafeMutableBytes { " + symbol + "($0.baseAddress, $0.count) }"
 		}
 		fmt.Fprintf(b, "    let _result = %s\n", call)
 	}

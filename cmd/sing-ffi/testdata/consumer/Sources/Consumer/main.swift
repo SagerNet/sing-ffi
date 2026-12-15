@@ -22,13 +22,7 @@ do {
     precondition(error.localizedDescription == "missing groups")
 }
 
-let context = GoContext()
-try check(context)
-context.cancel()
-do {
-    try check(context)
-    fatalError("accepted a cancelled context")
-} catch is CancellationError {}
+try await check()
 
 try await withThrowingTaskGroup(of: Void.self) { tasks in
     for delta in 0..<32 {
@@ -96,6 +90,8 @@ let formatted = try store.put(group)
 precondition(formatted == "[\(title)]" && notifications.wait(timeout: .now()) == .success)
 let alias = store.find(title)!
 precondition(store.same(alias))
+let aliases = try await store.aliases(2)
+precondition(aliases.count == 2 && aliases.allSatisfy { store.same($0) })
 let preferences = newPreferences()
 preferences.label = title
 preferences.limit = 32

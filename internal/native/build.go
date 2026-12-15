@@ -1,7 +1,6 @@
 package native
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -12,21 +11,9 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-func BuildTarget(ctx context.Context, dir, output string, src *bind.Sources, index int, env ...string) error {
+func BuildTarget(ctx context.Context, output string, src *bind.Sources, index int, env ...string) error {
 	job := src.Job
 	selected := job.Builds[index]
-	if index != 0 {
-		other := *job
-		other.Builds = job.Builds[index : index+1]
-		other.Platform.Targets = job.Platform.Targets[index : index+1]
-		alternate, err := bind.Generate(ctx, &other, env...)
-		if err != nil {
-			return E.Cause(err, "inspect ", selected.Target)
-		}
-		if !bytes.Equal(src.Go, alternate.Go) || !bytes.Equal(src.Swift, alternate.Swift) || !bytes.Equal(src.Kotlin, alternate.Kotlin) || !bytes.Equal(src.CSharp, alternate.CSharp) {
-			return E.New("exported bindings for ", selected.Target, " differ from ", job.Builds[0].Target, " in ", job.Platform.ID)
-		}
-	}
 	work, err := os.MkdirTemp("", "sing-ffi-go-")
 	if err != nil {
 		return err
@@ -59,7 +46,7 @@ func BuildTarget(ctx context.Context, dir, output string, src *bind.Sources, ind
 		args = append(args, "-a")
 	}
 	build := exec.CommandContext(ctx, "go", append(args, files...)...)
-	build.Dir = dir
+	build.Dir = job.Dir
 	build.Env = append(build.Environ(), "CGO_ENABLED=1", "ZERO_AR_DATE=1")
 	build.Env = append(build.Env, env...)
 	if log, err := build.CombinedOutput(); err != nil {

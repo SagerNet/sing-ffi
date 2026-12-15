@@ -38,7 +38,6 @@ func Update(groups []Group, delta int) ([]Group, error) {
 	return append(groups, Group{Title: "空"}), nil
 }
 
-//ffi:async
 func Fetch(ctx context.Context, groups []Group, delta int) ([]Group, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -48,7 +47,6 @@ func Fetch(ctx context.Context, groups []Group, delta int) ([]Group, error) {
 
 var waiting atomic.Int64
 
-//ffi:async
 func Wait(ctx context.Context) error {
 	waiting.Add(1)
 	defer waiting.Add(-1)
@@ -101,7 +99,6 @@ func (s *Store) Groups() []Group {
 	return slices.Clone(s.groups)
 }
 
-//ffi:async
 func (s *Store) Refresh(ctx context.Context, group Group) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -109,7 +106,6 @@ func (s *Store) Refresh(ctx context.Context, group Group) (string, error) {
 	return s.Put(group)
 }
 
-//ffi:async
 func (s *Store) WaitForUpdate(ctx context.Context) error {
 	s.mu.Lock()
 	changed := s.changed
@@ -122,6 +118,13 @@ func (s *Store) WaitForUpdate(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (s *Store) Aliases(ctx context.Context, count int) ([]*Store, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return slices.Repeat([]*Store{s}, count), nil
 }
 
 func (s *Store) Same(other *Store) bool {
@@ -197,7 +200,6 @@ type Resolver interface {
 	Hold(ctx context.Context) error
 }
 
-//ffi:async
 func ResolveAll(ctx context.Context, resolver Resolver, titles []string) ([]string, error) {
 	results := make([]string, len(titles))
 	g, ctx := errgroup.WithContext(ctx)
@@ -217,7 +219,6 @@ func ResolveAll(ctx context.Context, resolver Resolver, titles []string) ([]stri
 	return results, nil
 }
 
-//ffi:async
 func Hold(ctx context.Context, resolver Resolver) error {
 	waiting.Add(1)
 	defer waiting.Add(-1)

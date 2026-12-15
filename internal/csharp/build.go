@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 
 	"github.com/sagernet/sing-ffi/internal/bind"
 	"github.com/sagernet/sing-ffi/internal/native"
@@ -15,96 +14,57 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-var (
-	packageID = regexp.MustCompile(`^[a-zA-Z0-9_]+([.-][a-zA-Z0-9_]+)*$`)
-	version   = regexp.MustCompile(`^[0-9]+(\.[0-9]+){0,3}(-[a-zA-Z0-9.-]+)?(\+[a-zA-Z0-9.-]+)?$`)
-)
-
-func Artifacts(p project.Platform, name string) ([]string, error) {
-	if p.Format == "nuget" {
-		return []string{p.PackageID + "." + p.Version + ".nupkg"}, nil
-	}
-	targets, err := targetsFor(p, name)
-	if err != nil {
-		return nil, err
-	}
-	return projectFiles(name, targets), nil
-}
-
-func projectFiles(name string, targets []target) []string {
-	files := []string{"Bindings.cs", name + ".csproj"}
-	for _, t := range targets {
-		files = append(files, t.library)
-	}
-	return files
-}
-
-func BuildProject(ctx context.Context, dir, output string, src *bind.Sources, p project.Platform) error {
-	targets, err := targetsFor(p, src.Name)
-	if err != nil {
-		return err
-	}
-	if p.PackageID != "" && (len(p.PackageID) > 100 || !packageID.MatchString(p.PackageID)) {
-		return E.New("invalid NuGet package ID ", p.PackageID)
-	}
-	if p.Version != "" && !version.MatchString(p.Version) {
-		return E.New("invalid NuGet version ", p.Version)
-	}
-	if err = os.MkdirAll(output, 0o755); err != nil {
-		return err
-	}
-	filename := src.Name + ".csproj"
-	manifest := projectFile(p, targets)
+func (c *Toolchain) Build(ctx context.Context, src *bind.Sources) error {
+	p := c.job.Platform
+	parent := p.Output
 	if p.Format == "project" {
-		entries, err := os.ReadDir(output)
-		if err != nil {
-			return err
-		}
-		if len(entries) > 0 {
-			current, err := os.ReadFile(filepath.Join(output, filename))
-			if err != nil || !bytes.HasPrefix(current, []byte(projectHeader)) || !bytes.Contains(current, []byte(`Pack="true" PackagePath="runtimes/`)) {
-				return E.New("output directory is not a generated ", src.Name, " project: ", output)
-			}
-		}
+		parent = filepath.Dir(p.Output)
 	}
-	work, err := os.MkdirTemp(output, ".sing-ffi-")
+	err := os.MkdirAll(parent, 0o755)
+	if err != nil {
+		return err
+	}
+	work, err := os.MkdirTemp(parent, ".sing-ffi-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(work)
-	for i, t := range targets {
-		path := filepath.Join(work, t.library)
-		if err = os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			return err
-		}
-		if err = native.BuildTarget(ctx, dir, path, src, i, t.env...); err != nil {
-			return E.Cause(err, "build ", t.name)
-		}
+	stage := filepath.Join(work, "project")
+	builds, buildCtx := native.NewGroup(ctx, len(c.targets))
+	for i, t := range c.targets {
+		builds.Go(func(procs string) error {
+			path := filepath.Join(stage, t.library)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				return err
+			}
+			env := append(t.env, "GOMAXPROCS="+procs)
+			if err := native.BuildTarget(buildCtx, path, src, i, env...); err != nil {
+				return E.Cause(err, "build ", t.name)
+			}
+			return nil
+		})
 	}
-	path := filepath.Join(work, filename)
-	if err = os.WriteFile(path, manifest, 0o644); err != nil {
+	if err = builds.Wait(); err != nil {
 		return err
 	}
-	if err = os.WriteFile(filepath.Join(work, "Bindings.cs"), src.CSharp, 0o644); err != nil {
+	manifest := filepath.Join(stage, c.job.Name+".csproj")
+	if err = os.WriteFile(manifest, projectFile(p, c.targets), 0o644); err != nil {
+		return err
+	}
+	if err = os.WriteFile(filepath.Join(stage, "Bindings.cs"), src.CSharp, 0o644); err != nil {
 		return err
 	}
 	if p.Format == "nuget" {
-		pack := exec.CommandContext(ctx, "dotnet", "pack", path, "-o", output, "-p:NuGetAudit=false")
+		pack := exec.CommandContext(ctx, "dotnet", "pack", manifest, "-o", p.Output, "-p:NuGetAudit=false")
 		if log, err := pack.CombinedOutput(); err != nil {
 			return E.Cause(err, "pack NuGet: ", string(log))
 		}
 		return nil
 	}
-	for _, file := range projectFiles(src.Name, targets) {
-		dest := filepath.Join(output, file)
-		if err = os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-			return err
-		}
-		if err = os.Rename(filepath.Join(work, file), dest); err != nil {
-			return err
-		}
+	if err = os.Rename(p.Output, filepath.Join(work, "old")); err != nil && !os.IsNotExist(err) {
+		return err
 	}
-	return nil
+	return os.Rename(stage, p.Output)
 }
 
 const projectHeader = `<Project Sdk="Microsoft.NET.Sdk">
@@ -118,12 +78,7 @@ func projectFile(p project.Platform, targets []target) []byte {
 	var b bytes.Buffer
 	b.WriteString(projectHeader)
 	b.WriteString("    <AssemblyName>$(MSBuildProjectName).Bindings</AssemblyName>\n")
-	if p.PackageID != "" {
-		fmt.Fprintf(&b, "    <PackageId>%s</PackageId>\n", p.PackageID)
-	}
-	if p.Version != "" {
-		fmt.Fprintf(&b, "    <Version>%s</Version>\n", p.Version)
-	}
+	fmt.Fprintf(&b, "    <PackageId>%s</PackageId>\n    <Version>%s</Version>\n", p.PackageID, p.Version)
 	if len(targets) > 1 {
 		b.WriteString(`    <IsRidAgnostic>false</IsRidAgnostic>
     <_SingFfiRuntime>$(RuntimeIdentifier)</_SingFfiRuntime>

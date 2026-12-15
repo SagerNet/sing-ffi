@@ -19,7 +19,7 @@ static jbyteArray bytes(JNIEnv *env, void *ptr, size_t size) {
     return data;
 }
 
-JNIEXPORT jbyteArray JNICALL %[2]scall(JNIEnv *env, jobject self, jint index, jlong handle, jbyteArray input) {
+JNIEXPORT jbyteArray JNICALL %[2]scall(JNIEnv *env, jobject self, jint index, jbyteArray input) {
     jsize size = (*env)->GetArrayLength(env, input);
     jbyte *data = size ? (*env)->GetByteArrayElements(env, input, NULL) : NULL;
     if (size && !data) return NULL;
@@ -30,11 +30,7 @@ JNIEXPORT jbyteArray JNICALL %[2]scall(JNIEnv *env, jobject self, jint index, jl
 		if f.async {
 			continue
 		}
-		handle := ""
-		if f.hasContext {
-			handle = "handle, "
-		}
-		fmt.Fprintf(&b, "    case %d: result = ffi_%s_%s(%sdata, size); break;\n", i, m.name, f.symbol(), handle)
+		fmt.Fprintf(&b, "    case %d: result = ffi_%s_%s(data, size); break;\n", i, m.name, f.symbol())
 	}
 	fmt.Fprintf(&b, `    default:
         if (data) (*env)->ReleaseByteArrayElements(env, input, data, JNI_ABORT);
@@ -54,7 +50,7 @@ JNIEXPORT jbyteArray JNICALL %[2]scall(JNIEnv *env, jobject self, jint index, jl
     return NULL;
 }
 `, m.name)
-	if m.hasContext() {
+	if m.hasAsync() {
 		fmt.Fprintf(&b, `
 JNIEXPORT jlong JNICALL %[2]screate(JNIEnv *env, jobject self) {
     return ffi_%[1]s_context_create();
@@ -81,7 +77,33 @@ JNIEXPORT void JNICALL %[2]sreleaseObject(JNIEnv *env, jobject self, jlong handl
 `, m.name, prefix)
 	}
 	if m.hasAsync() || m.hasCallbacks() {
-		b.WriteString("\nstatic JavaVM *jvm;\n")
+		b.WriteString(`
+static JavaVM *jvm;
+
+#ifdef _WIN32
+#include <windows.h>
+static DWORD attached;
+static void WINAPI detach(void *env) { (*jvm)->DetachCurrentThread(jvm); }
+static int track(void) { return (attached = FlsAlloc(detach)) != FLS_OUT_OF_INDEXES; }
+static void mark(JNIEnv *env) { FlsSetValue(attached, env); }
+#else
+#include <pthread.h>
+static pthread_key_t attached;
+static void detach(void *env) { (*jvm)->DetachCurrentThread(jvm); }
+static int track(void) { return pthread_key_create(&attached, detach) == 0; }
+static void mark(JNIEnv *env) { pthread_setspecific(attached, env); }
+#endif
+
+static JNIEnv *attach(void) {
+    JNIEnv *env;
+    jint status = (*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6);
+    if (status == JNI_OK) return env;
+    if (status != JNI_EDETACHED) return NULL;
+    if ((*jvm)->AttachCurrentThreadAsDaemon(jvm, (void *)&env, NULL) != JNI_OK) return NULL;
+    mark(env);
+    return env;
+}
+`)
 		if m.hasAsync() {
 			b.WriteString("static jmethodID complete;\n")
 		}
@@ -93,7 +115,7 @@ JNIEXPORT void JNICALL %[2]sreleaseObject(JNIEnv *env, jobject self, jlong handl
 		}
 		fmt.Fprintf(&b, `
 JNIEXPORT jboolean JNICALL %sinitialize(JNIEnv *env, jobject self) {
-    if ((*env)->GetJavaVM(env, &jvm) != JNI_OK) return JNI_FALSE;
+    if ((*env)->GetJavaVM(env, &jvm) != JNI_OK || !track()) return JNI_FALSE;
 `, prefix)
 		if m.hasAsync() {
 			fmt.Fprintf(&b, `    jclass completion = (*env)->FindClass(env, "%s/Completion");
@@ -118,25 +140,13 @@ JNIEXPORT jboolean JNICALL %sinitialize(JNIEnv *env, jobject self) {
     if (!cancelCallback) return JNI_FALSE;
 `)
 		}
-		b.WriteString(`    return JNI_TRUE;
-}
-
-static JNIEnv *attach(jint *status) {
-    JNIEnv *env;
-    *status = (*jvm)->GetEnv(jvm, (void **)&env, JNI_VERSION_1_6);
-    if (*status == JNI_OK) return env;
-    if (*status != JNI_EDETACHED) return NULL;
-    if ((*jvm)->AttachCurrentThreadAsDaemon(jvm, (void *)&env, NULL) != JNI_OK) return NULL;
-    return env;
-}
-`)
+		b.WriteString("    return JNI_TRUE;\n}\n")
 	}
 	if m.hasCallbacks() {
 		fmt.Fprintf(&b, `
 static void dispatch(uintptr_t user, int32_t method, void *data, size_t size, %[1]sResult *out) {
     jobject callback = (jobject)user;
-    jint status;
-    JNIEnv *env = attach(&status);
+    JNIEnv *env = attach();
     if (!env) {
         if (out) out->failed = 1;
         return;
@@ -181,7 +191,6 @@ static void dispatch(uintptr_t user, int32_t method, void *data, size_t size, %[
         }
         if (output) (*env)->DeleteLocalRef(env, output);
     }
-    if (status == JNI_EDETACHED) (*jvm)->DetachCurrentThread(jvm);
 }
 
 JNIEXPORT jlong JNICALL %[2]screateCallback(JNIEnv *env, jobject self, jobject callback) {
@@ -211,8 +220,7 @@ JNIEXPORT jboolean JNICALL %[2]scompleteCallback(JNIEnv *env, jobject self, jlon
 		fmt.Fprintf(&b, `
 static void finish(uintptr_t user, %[1]sResult result) {
     jobject callback = (jobject)user;
-    jint status;
-    JNIEnv *env = attach(&status);
+    JNIEnv *env = attach();
     if (!env) {
         ffi_%[1]s_free(result.data);
         return;
@@ -225,7 +233,6 @@ static void finish(uintptr_t user, %[1]sResult result) {
     }
     (*env)->DeleteGlobalRef(env, callback);
     if ((*env)->ExceptionCheck(env)) (*env)->ExceptionDescribe(env);
-    if (status == JNI_EDETACHED) (*jvm)->DetachCurrentThread(jvm);
 }
 
 JNIEXPORT void JNICALL %[2]sstart(JNIEnv *env, jobject self, jint index, jlong handle, jbyteArray input, jobject callback) {

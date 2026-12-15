@@ -12,13 +12,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 
-	"github.com/sagernet/sing-ffi/internal/android"
-	"github.com/sagernet/sing-ffi/internal/csharp"
-	"github.com/sagernet/sing-ffi/internal/jvm"
 	"github.com/sagernet/sing-ffi/internal/native"
 	"github.com/sagernet/sing-ffi/internal/project"
+	E "github.com/sagernet/sing/common/exceptions"
 )
 
 type buildCache struct {
@@ -27,26 +24,24 @@ type buildCache struct {
 	outputs []string
 }
 
-func checkBuild(ctx context.Context, job *project.Job, envs [][]string) (buildCache, error) {
-	var cache buildCache
-	if !cacheEnabled {
-		if job.Platform.Type == "apple" {
-			return cache, native.Inspect(ctx, job, envs, nil)
-		}
-		return cache, nil
-	}
+func checkBuild(ctx context.Context, job *project.Job, tools toolchain) (buildCache, error) {
+	cache := buildCache{outputs: tools.Outputs()}
+	envs := tools.Environments()
 	h := sha256.New()
-	if err := native.Inspect(ctx, job, envs, h); err != nil {
+	err := native.Inspect(ctx, job, envs, h)
+	if err != nil {
 		return cache, err
 	}
 	root, err := os.UserCacheDir()
 	if err != nil {
-		return cache, nil
+		return cache, err
 	}
-	p := job.Platform
 	executable, err := os.Executable()
-	if err != nil || hashFile(h, executable) != nil {
-		return cache, nil
+	if err != nil {
+		return cache, err
+	}
+	if err = hashFile(h, executable); err != nil {
+		return cache, err
 	}
 	if err = json.NewEncoder(h).Encode(job); err != nil {
 		return cache, err
@@ -54,57 +49,24 @@ func checkBuild(ctx context.Context, job *project.Job, envs [][]string) (buildCa
 	for _, key := range []string{"GOFLAGS", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS", "CC", "CXX", "SDKROOT", "DEVELOPER_DIR", "JAVA_HOME", "KOTLIN_HOME"} {
 		fmt.Fprintf(h, "%s=%s\x00", key, os.Getenv(key))
 	}
-	var tools []string
-	switch p.Type {
-	case "apple":
-		compiler, err := exec.CommandContext(ctx, "xcrun", "--find", "clang").Output()
-		if err != nil {
-			return cache, nil
-		}
-		tools = []string{strings.TrimSpace(string(compiler)), "xcodebuild"}
-		cache.outputs = []string{
-			filepath.Join(p.Output, "Package.swift"),
-			filepath.Join(p.Output, "Sources", job.Name, "Bindings.swift"),
-			filepath.Join(p.Output, "C"+job.Name+".xcframework"),
-		}
-	case "android":
-		tools = []string{"kotlinc", "java"}
-		if jar, err := jvm.CoroutinesJar(); err == nil {
-			tools = append(tools, jar, filepath.Join(filepath.Dir(jar), "kotlin-compiler.jar"))
-		}
-		path := android.ArtifactPath(p)
-		cache.outputs = []string{path}
-		if p.Format == "maven" {
-			cache.outputs = append(cache.outputs, strings.TrimSuffix(path, ".aar")+".pom")
-		}
-	case "csharp":
-		if p.Format == "nuget" {
-			tools = []string{"dotnet"}
-		}
-		files, err := csharp.Artifacts(p, job.Name)
-		if err != nil {
-			return cache, err
-		}
-		for _, file := range files {
-			cache.outputs = append(cache.outputs, filepath.Join(p.Output, file))
-		}
-	case "kotlin":
-		cache.outputs = []string{filepath.Join(p.Output, job.Name+".kt"), filepath.Join(p.Output, jvm.LibraryName(p.LibName))}
+	names, err := tools.Tools(ctx)
+	if err != nil {
+		return cache, err
 	}
-	for _, tool := range tools {
+	for _, tool := range names {
 		if !filepath.IsAbs(tool) {
 			tool, err = exec.LookPath(tool)
 			if err != nil {
-				return cache, nil
+				return cache, err
 			}
 		}
 		path, err := filepath.EvalSymlinks(tool)
 		if err != nil {
-			return cache, nil
+			return cache, err
 		}
 		info, err := os.Stat(path)
 		if err != nil {
-			return cache, nil
+			return cache, err
 		}
 		fmt.Fprintf(h, "%s %d %d\n", path, info.Size(), info.ModTime().UnixNano())
 	}
@@ -117,7 +79,7 @@ func checkBuild(ctx context.Context, job *project.Job, envs [][]string) (buildCa
 			}
 			libraries[path] = true
 			if err = hashFile(h, path); err != nil {
-				return cache, nil
+				return cache, err
 			}
 		}
 	}
@@ -154,18 +116,18 @@ func (c buildCache) fingerprint() []byte {
 }
 
 func (c buildCache) current() bool {
-	if c.path == "" {
-		return false
-	}
 	stamp, err := os.ReadFile(c.path)
 	return err == nil && bytes.HasPrefix(stamp, c.inputs) && bytes.Equal(stamp, c.fingerprint())
 }
 
-func (c buildCache) save() {
-	if c.path == "" {
-		return
+func (c buildCache) save() error {
+	stamp := c.fingerprint()
+	if stamp == nil {
+		return E.New("missing build outputs")
 	}
-	if stamp := c.fingerprint(); stamp != nil && os.MkdirAll(filepath.Dir(c.path), 0o700) == nil {
-		_ = os.WriteFile(c.path, stamp, 0o600)
+	err := os.MkdirAll(filepath.Dir(c.path), 0o700)
+	if err != nil {
+		return err
 	}
+	return os.WriteFile(c.path, stamp, 0o600)
 }

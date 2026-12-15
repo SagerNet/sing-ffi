@@ -68,23 +68,6 @@ public sealed class GoException(string message) : Exception(message);
 			fmt.Fprintf(&b, "\npublic readonly record struct %s(%s);\n", v.csharpType(), strings.Join(fields, ", "))
 		}
 	}
-	explicitContext := slices.ContainsFunc(m.functions, func(f function) bool { return f.hasContext && !f.async })
-	if explicitContext {
-		b.WriteString(`
-public sealed class GoContext : SafeHandle
-{
-    public GoContext() : base(0, true) => SetHandle((nint)_Native.Create());
-    public override bool IsInvalid => handle == 0;
-    public void Cancel() => _Native.Cancel(this);
-
-    protected override bool ReleaseHandle()
-    {
-        _Native.Release((ulong)handle);
-        return true;
-    }
-}
-`)
-	}
 	fmt.Fprintf(&b, `
 internal static unsafe partial class _Native
 {
@@ -106,25 +89,16 @@ internal static unsafe partial class _Native
     [LibraryImport(Library, EntryPoint = "ffi_%[1]s_free")]
     private static partial void Free(void* data);
 `, m.name)
-	if m.hasContext() {
+	if m.hasAsync() {
 		fmt.Fprintf(&b, `
     [LibraryImport(Library, EntryPoint = "ffi_%[1]s_context_create")]
     internal static partial ulong Create();
 
+    [LibraryImport(Library, EntryPoint = "ffi_%[1]s_context_cancel")]
+    internal static partial void Cancel(ulong handle);
+
     [LibraryImport(Library, EntryPoint = "ffi_%[1]s_context_release")]
     internal static partial void Release(ulong handle);
-`, m.name)
-	}
-	if explicitContext {
-		fmt.Fprintf(&b, `
-    [LibraryImport(Library, EntryPoint = "ffi_%s_context_cancel")]
-    internal static partial void Cancel(GoContext context);
-`, m.name)
-	}
-	if m.hasAsync() {
-		fmt.Fprintf(&b, `
-    [LibraryImport(Library, EntryPoint = "ffi_%s_context_cancel")]
-    internal static partial void Cancel(ulong handle);
 `, m.name)
 	}
 	if m.hasObjects() {
@@ -159,11 +133,7 @@ internal static unsafe partial class _Native
 		if f.async {
 			fmt.Fprintf(&b, "    internal static partial void Call%s(ulong handle, byte* data, nuint size, nint user, delegate* unmanaged[Cdecl]<nint, Result, void> completion);\n", f.symbol())
 		} else {
-			var context string
-			if f.hasContext {
-				context = "GoContext context, "
-			}
-			fmt.Fprintf(&b, "    internal static partial Result Call%s(%sbyte* data, nuint size);\n", f.symbol(), context)
+			fmt.Fprintf(&b, "    internal static partial Result Call%s(byte* data, nuint size);\n", f.symbol())
 		}
 	}
 	b.WriteString(`}
@@ -375,9 +345,6 @@ func (v *value) csharpRead(b *bytes.Buffer) {
 
 func (f function) csharpParams() ([]string, []string) {
 	var params, args []string
-	if f.hasContext && !f.async {
-		params = append(params, "GoContext context")
-	}
 	for i, p := range f.params {
 		name := p.name
 		if name == "" || name == "_" {
@@ -457,14 +424,10 @@ func (f function) csharpBody(b *bytes.Buffer, args []string) {
 		fmt.Fprintf(b, "        return _Start(_Native.Call%s, %s, %s, cancellationToken);\n", f.symbol(), data, decode)
 	} else {
 		b.WriteString("        _Native.Result _result;\n")
-		var context string
-		if f.hasContext {
-			context = "context, "
-		}
 		if f.receiver != nil || len(f.params) > 0 {
-			fmt.Fprintf(b, "        fixed (byte* _data = _input.Bytes)\n            _result = _Native.Call%s(%s_data, (nuint)_input.Bytes.Length);\n", f.symbol(), context)
+			fmt.Fprintf(b, "        fixed (byte* _data = _input.Bytes)\n            _result = _Native.Call%s(_data, (nuint)_input.Bytes.Length);\n", f.symbol())
 		} else {
-			fmt.Fprintf(b, "        _result = _Native.Call%s(%snull, 0);\n", f.symbol(), context)
+			fmt.Fprintf(b, "        _result = _Native.Call%s(null, 0);\n", f.symbol())
 		}
 		b.WriteString("        using (_result)\n")
 		if f.result == nil {

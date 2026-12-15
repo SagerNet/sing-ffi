@@ -1,5 +1,4 @@
 import ffi.catalog.Formatter
-import ffi.catalog.GoContext
 import ffi.catalog.GoException
 import ffi.catalog.Group
 import ffi.catalog.Item
@@ -49,11 +48,7 @@ fun main() = runBlocking {
     check(runCatching { update(listOf(invalid), 0) }.exceptionOrNull() is IllegalArgumentException)
     val error = runCatching { update(emptyList(), 0) }.exceptionOrNull()
     check(error is GoException && error.message == "missing groups")
-    GoContext().use { ctx ->
-        checkContext(ctx)
-        ctx.cancel()
-        check(runCatching { checkContext(ctx) }.exceptionOrNull() is CancellationException)
-    }
+    checkContext()
 
     withTimeout(10_000) {
         val calls = List(32) { i -> async { fetch(listOf(group), i.toLong()) } }
@@ -101,6 +96,9 @@ fun main() = runBlocking {
                 }
             }
             check(choose(selection, store) == "$title #2")
+            val aliases = store.aliases(2)
+            check(aliases.size == 2)
+            aliases.forEach { alias -> checkNotNull(alias).use { check(store.same(it)) } }
             val pending = launch { store.waitForUpdate() }
             while (!waiting()) delay(1)
             pending.cancelAndJoin()

@@ -36,7 +36,7 @@ void ffi_%[1]s_callback_release(uint64_t handle);
 	if m.hasAsyncCallbacks() {
 		fmt.Fprintf(&b, "int32_t ffi_%s_callback_complete(uint64_t id, void *data, size_t size, int32_t failed);\n", m.name)
 	}
-	if m.hasContext() {
+	if m.hasAsync() {
 		fmt.Fprintf(&b, `uint64_t ffi_%[1]s_context_create(void);
 void ffi_%[1]s_context_cancel(uint64_t handle);
 void ffi_%[1]s_context_release(uint64_t handle);
@@ -44,12 +44,9 @@ void ffi_%[1]s_context_release(uint64_t handle);
 	}
 	for _, f := range m.functions {
 		ret, params := m.name+"Result", "void *data, size_t size"
-		if f.hasContext {
-			params = "uint64_t handle, " + params
-		}
 		if f.async {
 			ret = "void"
-			params += ", uintptr_t user, " + m.name + "Completion completion"
+			params = "uint64_t handle, " + params + ", uintptr_t user, " + m.name + "Completion completion"
 		}
 		fmt.Fprintf(&b, "%s ffi_%s_%s(%s);\n", ret, m.name, f.symbol(), params)
 	}
@@ -67,11 +64,11 @@ func (m *module) goSource() []byte {
 		fmt.Fprintf(&b, "static inline void invoke(%[1]sDispatch fn, uintptr_t user, int32_t method, void *data, size_t size, %[1]sResult *out) { fn(user, method, data, size, out); }\n", m.name)
 	}
 	b.WriteString("*/\nimport \"C\"\nimport (\n\"unsafe\"\n\"encoding/binary\"\n")
-	references := m.hasContext() || m.hasObjects() || m.hasCallbacks()
+	references := m.hasAsync() || m.hasObjects() || m.hasCallbacks()
 	if references {
 		b.WriteString("\"errors\"\n\"sync\"\n")
 	}
-	if m.hasContext() || m.hasCallbacks() {
+	if m.hasAsync() || m.hasCallbacks() {
 		b.WriteString("\"context\"\n")
 	}
 	if m.hasCallbacks() {
@@ -105,7 +102,7 @@ func failure(err error) C.%[1]sResult {
 	copy(unsafe.Slice((*byte)(out.data),len(message)),message)
 	out.failed=1
 `, m.name)
-	if m.hasContext() || m.hasCallbacks() {
+	if m.hasAsync() || m.hasCallbacks() {
 		b.WriteString(`switch {
 	case errors.Is(err, context.Canceled):
 		out.failed=2
@@ -118,7 +115,7 @@ func failure(err error) C.%[1]sResult {
 	if references {
 		m.goReferences(&b)
 	}
-	if m.hasContext() {
+	if m.hasAsync() {
 		m.goContexts(&b)
 	}
 	for _, v := range m.values {
@@ -160,9 +157,7 @@ func ffi_%[1]s_context_cancel(handle C.uint64_t) {
 func ffi_%[1]s_context_release(handle C.uint64_t) {
 	if c,ok := drop(uint64(handle)).(callContext); ok { c.cancel() }
 }
-`, m.name)
-	if m.hasAsync() {
-		fmt.Fprintf(b, `
+
 func run(handle C.uint64_t, user C.uintptr_t, completion C.%[1]sCompletion, call func(context.Context) C.%[1]sResult) {
 	ctx := lookup[callContext](uint64(handle)).ctx
 	var out C.%[1]sResult
@@ -175,25 +170,18 @@ func run(handle C.uint64_t, user C.uintptr_t, completion C.%[1]sCompletion, call
 	C.complete(completion, user, out)
 }
 `, m.name)
-	}
 }
 
 func (m *module) goFunction(b *bytes.Buffer, f function) {
 	name := "ffi_" + m.name + "_" + f.symbol()
 	params, ret := "data unsafe.Pointer,size C.size_t", "C."+m.name+"Result"
-	if f.hasContext {
-		params = "handle C.uint64_t," + params
-	}
 	if f.async {
-		params += ",user C.uintptr_t,completion C." + m.name + "Completion"
+		params = "handle C.uint64_t," + params + ",user C.uintptr_t,completion C." + m.name + "Completion"
 		ret = ""
 	}
 	fmt.Fprintf(b, "\n//export %s\nfunc %s(%s) %s {\n", name, name, params, ret)
 	var args, returns []string
-	if f.hasContext {
-		if !f.async {
-			b.WriteString("ctx:=lookup[callContext](uint64(handle)).ctx\nif ctx==nil{return failure(context.Canceled)}\n")
-		}
+	if f.async {
 		args = append(args, "ctx")
 	}
 	if len(f.params) > 0 || f.receiver != nil {

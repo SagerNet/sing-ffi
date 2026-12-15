@@ -28,15 +28,7 @@ try
 }
 catch (GoException e) when (e.Message == "missing groups") { }
 
-using var context = new GoContext();
-Api.Check(context);
-context.Cancel();
-try
-{
-    Api.Check(context);
-    throw new Exception("Expected context cancellation");
-}
-catch (OperationCanceledException) { }
+await Api.CheckAsync();
 
 using var source = new CancellationTokenSource();
 var waiting = Api.WaitAsync(source.Token);
@@ -67,6 +59,10 @@ if (title != "你好\0🦊:7" || formatter.LastTitle != title || store.Groups().
 using var alias = store.Find(groups[0].Title) ?? throw new Exception("Missing group");
 if (!store.Same(alias) || store.Same(null) || store.Find("absent") != null)
     throw new Exception("Invalid object identity");
+foreach (var copy in await store.AliasesAsync(2))
+    using (copy)
+        if (!store.Same(copy))
+            throw new Exception("Invalid object array");
 
 try
 {

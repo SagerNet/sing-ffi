@@ -17,6 +17,6 @@ func TestNuGetPackage(t *testing.T) {
 	if err := os.CopyFS(consumer, os.DirFS("testdata/dotnet")); err != nil {
 		t.Fatal(err)
 	}
-	run(t, buildCLI(t), "build", "-c", "./testdata/ffi.json", "--platform", "csharp", "--set", "OUT="+consumer)
+	run(t, buildCLI(t), "build", "./testdata/ffi.json", "--platform", "csharp", "--set", "OUT="+consumer)
 	run(t, "dotnet", "run", "--project", consumer)
 }

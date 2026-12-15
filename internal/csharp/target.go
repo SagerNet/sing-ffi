@@ -1,72 +1,107 @@
 package csharp
 
 import (
+	"context"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"runtime"
-	"strings"
 
 	"github.com/sagernet/sing-ffi/internal/project"
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 )
+
+type Toolchain struct {
+	job     *project.Job
+	targets []target
+	zig     bool
+}
 
 type target struct {
 	name, rid, library string
 	env                []string
 }
 
-func targetsFor(p project.Platform, module string) ([]target, error) {
-	names := p.Targets
-	if len(names) == 0 {
-		osName := runtime.GOOS
-		if osName == "darwin" {
-			osName = "macos"
-		}
-		names = []string{osName + "/" + runtime.GOARCH}
+var (
+	packageID = regexp.MustCompile(`^[a-zA-Z0-9_]+([.-][a-zA-Z0-9_]+)*$`)
+	version   = regexp.MustCompile(`^[0-9]+(\.[0-9]+){0,3}(-[a-zA-Z0-9.-]+)?(\+[a-zA-Z0-9.-]+)?$`)
+)
+
+func Resolve(job *project.Job) (*Toolchain, error) {
+	p := job.Platform
+	if len(p.PackageID) > 100 || !packageID.MatchString(p.PackageID) {
+		return nil, E.New("invalid NuGet package ID ", p.PackageID)
 	}
-	targets := make([]target, 0, len(names))
-	for _, name := range names {
-		goos, arch, _ := strings.Cut(name, "/")
-		cpu := map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[arch]
-		var platform, file string
-		switch goos {
+	if !version.MatchString(p.Version) {
+		return nil, E.New("invalid NuGet version ", p.Version)
+	}
+	c := &Toolchain{job: job}
+	targetCompiler := len(job.Builds) == 1 && os.Getenv("CC") != ""
+	for _, build := range job.Builds {
+		t := build.Target
+		goos, platform, file := t.OS, t.OS, "lib"+job.Name+".so"
+		switch t.OS {
 		case "macos":
 			if runtime.GOOS != "darwin" {
-				return nil, E.New("building ", name, " requires macOS")
+				return nil, E.New("building ", t.String(), " requires macOS")
 			}
-			goos, platform, file = "darwin", "osx", "lib"+module+".dylib"
-		case "linux":
-			platform, file = "linux", "lib"+module+".so"
+			goos, platform, file = "darwin", "osx", "lib"+job.Name+".dylib"
 		case "windows":
-			platform, file = "win", module+".dll"
+			platform, file = "win", job.Name+".dll"
 		}
-		if cpu == "" || platform == "" {
-			return nil, E.New("unsupported .NET target ", name)
-		}
-		env := []string{"GOOS=" + goos, "GOARCH=" + arch, "CGO_ENABLED=1"}
-		if goos != "darwin" && (goos != runtime.GOOS || arch != runtime.GOARCH) && os.Getenv("CC") == "" {
-			if _, err := exec.LookPath("zig"); err != nil {
-				return nil, E.New("cross-compiling ", name, " requires Zig or a target C compiler in CC")
+		env := []string{"GOOS=" + goos, "GOARCH=" + t.Arch, "CGO_ENABLED=1"}
+		if goos != "darwin" && (goos != runtime.GOOS || t.Arch != runtime.GOARCH) && !targetCompiler {
+			cpu := "x86_64"
+			if t.Arch == "arm64" {
+				cpu = "aarch64"
 			}
 			triple := cpu + "-" + goos + "-gnu"
 			env = append(env, "CC=zig cc -target "+triple, "CXX=zig c++ -target "+triple)
+			c.zig = true
 		}
+		arch := t.Arch
 		if arch == "amd64" {
 			arch = "x64"
 		}
 		rid := platform + "-" + arch
-		if len(names) > 1 {
+		if len(job.Builds) > 1 {
 			file = "runtimes/" + rid + "/native/" + file
 		}
-		targets = append(targets, target{name: name, rid: rid, library: file, env: env})
+		c.targets = append(c.targets, target{name: t.String(), rid: rid, library: file, env: env})
 	}
-	return targets, nil
+	if c.zig {
+		if _, err := exec.LookPath("zig"); err != nil {
+			return nil, E.New("cross-compiling multiple .NET targets requires Zig, a single target also accepts its C compiler in CC")
+		}
+	}
+	return c, nil
 }
 
-func EnvironmentFor(p project.Platform) ([]string, error) {
-	targets, err := targetsFor(p, "")
-	if err != nil {
-		return nil, err
+func (c *Toolchain) Environments() [][]string {
+	return common.Map(c.targets, func(t target) []string { return t.env })
+}
+
+func (c *Toolchain) Tools(context.Context) ([]string, error) {
+	var tools []string
+	if c.zig {
+		tools = append(tools, "zig")
 	}
-	return targets[0].env, nil
+	if c.job.Platform.Format == "nuget" {
+		tools = append(tools, "dotnet")
+	}
+	return tools, nil
+}
+
+func (c *Toolchain) Outputs() []string {
+	p := c.job.Platform
+	if p.Format == "nuget" {
+		return []string{filepath.Join(p.Output, p.PackageID+"."+p.Version+".nupkg")}
+	}
+	outputs := []string{filepath.Join(p.Output, "Bindings.cs"), filepath.Join(p.Output, c.job.Name+".csproj")}
+	for _, t := range c.targets {
+		outputs = append(outputs, filepath.Join(p.Output, t.library))
+	}
+	return outputs
 }

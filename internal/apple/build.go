@@ -12,51 +12,34 @@ import (
 
 	"github.com/sagernet/sing-ffi/internal/bind"
 	"github.com/sagernet/sing-ffi/internal/native"
-	"github.com/sagernet/sing-ffi/internal/project"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-func BuildProject(ctx context.Context, dir, output string, src *bind.Sources, p project.Platform) error {
-	targets, platforms, err := resolveTargets(p)
+func (c *Toolchain) Build(ctx context.Context, src *bind.Sources) error {
+	name, output := c.job.Name, c.job.Platform.Output
+	err := os.MkdirAll(output, 0o755)
 	if err != nil {
 		return err
 	}
-	output, err = filepath.Abs(output)
-	if err != nil {
-		return err
-	}
-	if err = os.MkdirAll(output, 0o755); err != nil {
-		return err
-	}
-	entries, err := os.ReadDir(output)
-	if err != nil {
-		return err
-	}
-	if len(entries) > 0 {
-		if _, err := readManifest(os.DirFS(output), src.Name); err != nil {
-			return E.Cause(err, "check output directory ", output)
-		}
-	}
-
 	work, err := os.MkdirTemp(output, ".sing-ffi-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(work)
-	framework := "C" + src.Name + ".xcframework"
+	framework := "C" + name + ".xcframework"
 	artifact := filepath.Join(work, framework)
-	if err = buildXCFramework(ctx, dir, work, artifact, src, targets); err != nil {
+	if err = c.buildXCFramework(ctx, work, artifact, src); err != nil {
 		return err
 	}
 
-	sources := filepath.Join(output, "Sources", src.Name)
+	sources := filepath.Join(output, "Sources", name)
 	if err = os.MkdirAll(sources, 0o755); err != nil {
 		return err
 	}
 	if err = os.WriteFile(filepath.Join(sources, "Bindings.swift"), src.Swift, 0o644); err != nil {
 		return err
 	}
-	if err = os.WriteFile(filepath.Join(output, "Package.swift"), swiftManifest(src.Name, platforms, "", ""), 0o644); err != nil {
+	if err = os.WriteFile(filepath.Join(output, "Package.swift"), swiftManifest(name, c.platforms, "", ""), 0o644); err != nil {
 		return err
 	}
 	target := filepath.Join(output, framework)
@@ -66,23 +49,23 @@ func BuildProject(ctx context.Context, dir, output string, src *bind.Sources, p 
 	return os.Rename(artifact, target)
 }
 
-func buildXCFramework(ctx context.Context, dir, work, artifact string, src *bind.Sources, targets []target) error {
+func (c *Toolchain) buildXCFramework(ctx context.Context, work, artifact string, src *bind.Sources) error {
 	type library struct {
 		path  string
 		links []string
 	}
-	module := "C" + src.Name
+	module := "C" + c.job.Name
 	archives := make(map[string][]*library)
-	builds, buildCtx := native.NewGroup(ctx, len(targets))
-	for i, t := range targets {
+	builds, buildCtx := native.NewGroup(ctx, len(c.targets))
+	for i, t := range c.targets {
 		lib := &library{path: filepath.Join(work, t.label, "lib"+module+".a")}
 		archives[t.sdk] = append(archives[t.sdk], lib)
 		builds.Go(func(procs string) error {
 			env := append(t.env, "GOMAXPROCS="+procs)
-			if err := native.BuildTarget(buildCtx, dir, lib.path, src, i, env...); err != nil {
+			if err := native.BuildTarget(buildCtx, lib.path, src, i, env...); err != nil {
 				return E.Cause(err, "build ", t.label)
 			}
-			links, err := linkDependencies(buildCtx, dir, lib.path, t.cpu, src.Job.Builds[i].CgoLDFLAGS)
+			links, err := linkDependencies(buildCtx, c.job.Dir, lib.path, t.cpu, c.job.Builds[i].CgoLDFLAGS)
 			if err != nil {
 				return E.Cause(err, "link dependencies for ", t.label)
 			}

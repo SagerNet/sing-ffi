@@ -17,13 +17,11 @@ import (
 )
 
 type Sources struct {
-	Job                  *project.Job
-	JavaPackage, LibName string
-	Async, Callbacks     bool
-	AsyncCallbacks       bool
-	Name                 string
-	Go, Header, Swift    []byte
-	Kotlin, JNI, CSharp  []byte
+	Job                 *project.Job
+	Async, Callbacks    bool
+	AsyncCallbacks      bool
+	Go, Header, Swift   []byte
+	Kotlin, JNI, CSharp []byte
 }
 
 type module struct {
@@ -46,7 +44,6 @@ type function struct {
 	params      []field
 	result      *value
 	hasError    bool
-	hasContext  bool
 	async       bool
 }
 
@@ -112,14 +109,11 @@ func Generate(ctx context.Context, job *project.Job, env ...string) (*Sources, e
 	if err != nil {
 		return nil, E.Cause(err, "format Go bindings")
 	}
-	sources := &Sources{Name: job.Name, Job: job, JavaPackage: m.javaPackage, LibName: m.libName, Async: m.hasAsync(), Callbacks: m.hasCallbacks(), AsyncCallbacks: m.hasAsyncCallbacks(), Go: src}
+	sources := &Sources{Job: job, Async: m.hasAsync(), Callbacks: m.hasCallbacks(), AsyncCallbacks: m.hasAsyncCallbacks(), Go: src}
 	switch target := job.Platform.Binding(); target {
 	case "swift":
 		sources.Swift = m.swiftSource()
 		sources.Header = m.header()
-		if sources.Async {
-			sources.Header = append(sources.Header, m.objcBlocks()...)
-		}
 	case "csharp":
 		sources.CSharp = m.csharpSource()
 	case "kotlin", "android":
@@ -129,10 +123,6 @@ func Generate(ctx context.Context, job *project.Job, env ...string) (*Sources, e
 		return nil, E.New("unknown target ", target)
 	}
 	return sources, nil
-}
-
-func (m *module) hasContext() bool {
-	return slices.ContainsFunc(m.functions, func(f function) bool { return f.hasContext })
 }
 
 func (m *module) hasAsync() bool {
@@ -161,25 +151,6 @@ func (f function) symbol() string {
 }
 
 func (m *module) collect(p *packages.Package, exclude []string) error {
-	async := make(map[types.Object]bool)
-	for _, file := range p.Syntax {
-		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Doc == nil {
-				continue
-			}
-			for _, comment := range fn.Doc.List {
-				if strings.TrimSpace(comment.Text) != "//ffi:async" {
-					continue
-				}
-				if !fn.Name.IsExported() {
-					return E.New("//ffi:async requires an exported function or method: ", fn.Name.Name)
-				}
-				async[p.TypesInfo.Defs[fn.Name]] = true
-			}
-		}
-	}
-
 	scope := p.Types.Scope()
 	for _, symbol := range scope.Names() {
 		if !ast.IsExported(symbol) || slices.Contains(exclude, symbol) {
@@ -193,7 +164,7 @@ func (m *module) collect(p *packages.Package, exclude []string) error {
 			}
 			m.constants = append(m.constants, c)
 		case *types.Func:
-			f, err := m.signature(obj, async[obj], false)
+			f, err := m.signature(obj, false)
 			if err != nil {
 				return E.Cause(err, obj.FullName())
 			}
@@ -226,7 +197,7 @@ func (m *module) collect(p *packages.Package, exclude []string) error {
 				if !fn.Exported() || fn.Pkg() != m.pkg && len(method.Index()) > 1 || slices.Contains(exclude, v.name+"."+fn.Name()) {
 					continue
 				}
-				f, err := m.signature(fn, async[fn], false)
+				f, err := m.signature(fn, false)
 				if err != nil {
 					return E.Cause(err, fn.FullName())
 				}
@@ -243,7 +214,7 @@ func (m *module) collect(p *packages.Package, exclude []string) error {
 				if !fn.Exported() {
 					return E.New("cannot implement unexported interface method ", fn.FullName())
 				}
-				f, err := m.signature(fn, false, true)
+				f, err := m.signature(fn, true)
 				if err != nil {
 					return E.Cause(err, fn.FullName())
 				}
@@ -266,7 +237,7 @@ func (m *module) collect(p *packages.Package, exclude []string) error {
 }
 
 func (m *module) objectFields(v *value, st *types.Struct, methods *types.MethodSet, exclude []string) error {
-	var exported bool
+	var generated, private bool
 	members := make(map[string]int)
 	for method := range methods.Methods() {
 		members[lowerCamel(method.Obj().Name())]++
@@ -274,6 +245,8 @@ func (m *module) objectFields(v *value, st *types.Struct, methods *types.MethodS
 	for member := range st.Fields() {
 		if member.Exported() {
 			members[lowerCamel(member.Name())]++
+		} else {
+			private = true
 		}
 	}
 	for member := range st.Fields() {
@@ -281,7 +254,6 @@ func (m *module) objectFields(v *value, st *types.Struct, methods *types.MethodS
 		if !member.Exported() || member.Embedded() || slices.Contains(exclude, v.name+"."+name) {
 			continue
 		}
-		exported = true
 		if methods.Lookup(m.pkg, "Get"+name) != nil || methods.Lookup(m.pkg, "Set"+name) != nil {
 			continue
 		}
@@ -301,9 +273,10 @@ func (m *module) objectFields(v *value, st *types.Struct, methods *types.MethodS
 			get.property, set.property = name, name
 		}
 		m.functions = append(m.functions, get, set)
+		generated = true
 	}
 	constructor := "New" + v.name
-	if exported && m.pkg.Scope().Lookup(constructor) == nil && !slices.Contains(exclude, constructor) {
+	if generated && !private && m.pkg.Scope().Lookup(constructor) == nil && !slices.Contains(exclude, constructor) {
 		v.mark(false)
 		m.functions = append(m.functions, function{name: constructor, result: v, constructor: true})
 	}
@@ -331,9 +304,9 @@ func checkNames(functions []function) error {
 	return nil
 }
 
-func (m *module) signature(fn *types.Func, async, reverse bool) (function, error) {
+func (m *module) signature(fn *types.Func, reverse bool) (function, error) {
 	sig := fn.Signature()
-	f := function{name: fn.Name(), async: async}
+	f := function{name: fn.Name()}
 	if sig.TypeParams().Len() != 0 || sig.Variadic() {
 		return f, E.New("generic or variadic function")
 	}
@@ -348,7 +321,7 @@ func (m *module) signature(fn *types.Func, async, reverse bool) (function, error
 			if i != 0 {
 				return f, E.New("context.Context must be the first argument")
 			}
-			f.hasContext = true
+			f.async = true
 			continue
 		}
 		t, err := m.resolve(param.Type(), params)
@@ -364,14 +337,8 @@ func (m *module) signature(fn *types.Func, async, reverse bool) (function, error
 		f.hasError = true
 		n--
 	}
-	if reverse && f.hasContext {
-		if !f.hasError {
-			return f, E.New("callback methods with context.Context require error as the last result")
-		}
-		f.async = true
-	}
-	if async && (!f.hasContext || !f.hasError) {
-		return f, E.New("//ffi:async requires context.Context as the first argument and error as the last result")
+	if f.async && !f.hasError {
+		return f, E.New("context.Context requires error as the last result")
 	}
 	if n > 1 {
 		return f, E.New("expected one value and an optional error")
@@ -524,4 +491,8 @@ func lowerCamel(name string) string {
 		i++
 	}
 	return strings.ToLower(string(r[:i])) + string(r[i:])
+}
+
+func (v *value) hasObject() bool {
+	return v.object || v.element != nil && v.element.hasObject()
 }

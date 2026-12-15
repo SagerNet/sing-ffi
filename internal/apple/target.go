@@ -1,15 +1,25 @@
 package apple
 
 import (
+	"context"
 	"fmt"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 
 	"github.com/sagernet/sing-ffi/internal/project"
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 )
+
+type Toolchain struct {
+	job       *project.Job
+	targets   []target
+	platforms string
+}
 
 type target struct {
 	label string
@@ -20,21 +30,11 @@ type target struct {
 
 var versionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+(\.[0-9]+)?$`)
 
-func EnvironmentFor(p project.Platform) ([]string, error) {
-	targets, _, err := resolveTargets(p)
-	if err != nil {
-		return nil, err
-	}
-	return targets[0].env, nil
-}
-
-func resolveTargets(p project.Platform) ([]target, string, error) {
+func Resolve(job *project.Job) (*Toolchain, error) {
 	if runtime.GOOS != "darwin" {
-		return nil, "", E.New("building a Swift package requires macOS and Xcode")
+		return nil, E.New("building a Swift package requires macOS and Xcode")
 	}
-	if len(p.Targets) == 0 {
-		return nil, "", E.New("missing Apple targets")
-	}
+	p := job.Platform
 	systems := map[string]struct{ name, goos, sdk, simulator, version string }{
 		"macos": {"macOS", "darwin", "macosx", "", p.MacOSVersion},
 		"ios":   {"iOS", "ios", "iphoneos", "iphonesimulator", p.IOSVersion},
@@ -42,43 +42,53 @@ func resolveTargets(p project.Platform) ([]target, string, error) {
 	}
 	var targets []target
 	var platforms []string
-	seen := make(map[string]bool)
-	for _, label := range p.Targets {
-		if seen[label] {
-			return nil, "", E.New("duplicate Apple target ", label)
-		}
-		seen[label] = true
-		osName, arch, _ := strings.Cut(label, "/")
-		arch, simulator := strings.CutPrefix(arch, "simulator/")
-		system, ok := systems[osName]
-		if !ok || simulator && system.simulator == "" {
-			return nil, "", E.New("unsupported Apple target ", label)
-		}
+	for _, build := range job.Builds {
+		t := build.Target
+		system := systems[t.OS]
 		if !versionPattern.MatchString(system.version) {
-			return nil, "", E.New("invalid ", system.name, " version ", system.version)
+			return nil, E.New("invalid ", system.name, " version ", system.version)
 		}
 		platform := fmt.Sprintf(".%s(%q)", system.name, system.version)
 		if !slices.Contains(platforms, platform) {
 			platforms = append(platforms, platform)
 		}
-		cpu := arch
-		if arch == "amd64" && (simulator || osName == "macos") {
+		cpu := t.Arch
+		if cpu == "amd64" {
 			cpu = "x86_64"
-		} else if arch != "arm64" {
-			return nil, "", E.New("unsupported Apple target ", label)
 		}
 		sdk := system.sdk
-		triple := cpu + "-apple-" + osName + system.version
-		if simulator {
+		triple := cpu + "-apple-" + t.OS + system.version
+		if t.Simulator {
 			sdk = system.simulator
 			triple += "-simulator"
 		}
 		compiler := "xcrun --sdk " + sdk + " clang"
 		env := []string{
-			"GOOS=" + system.goos, "GOARCH=" + arch, "CGO_ENABLED=1",
+			"GOOS=" + system.goos, "GOARCH=" + t.Arch, "CGO_ENABLED=1",
 			"CC=" + compiler + " -target " + triple, "CXX=" + compiler + "++ -target " + triple,
 		}
-		targets = append(targets, target{label, sdk, cpu, env})
+		targets = append(targets, target{t.String(), sdk, cpu, env})
 	}
-	return targets, strings.Join(platforms, ", "), nil
+	return &Toolchain{job, targets, strings.Join(platforms, ", ")}, nil
+}
+
+func (c *Toolchain) Environments() [][]string {
+	return common.Map(c.targets, func(t target) []string { return t.env })
+}
+
+func (c *Toolchain) Tools(ctx context.Context) ([]string, error) {
+	compiler, err := exec.CommandContext(ctx, "xcrun", "--find", "clang").Output()
+	if err != nil {
+		return nil, E.Cause(err, "find clang")
+	}
+	return []string{strings.TrimSpace(string(compiler)), "xcodebuild"}, nil
+}
+
+func (c *Toolchain) Outputs() []string {
+	output, name := c.job.Platform.Output, c.job.Name
+	return []string{
+		filepath.Join(output, "Package.swift"),
+		filepath.Join(output, "Sources", name, "Bindings.swift"),
+		filepath.Join(output, "C"+name+".xcframework"),
+	}
 }

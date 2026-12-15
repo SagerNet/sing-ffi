@@ -16,7 +16,7 @@ func TestSwiftPackage(t *testing.T) {
 	}
 	cli := buildCLI(t)
 	local := filepath.Join(dir, "Catalog")
-	run(t, cli, "build", "--name", "Catalog", "-o", local, "./testdata/catalog")
+	run(t, cli, "build", "./testdata", "--platform", "apple", "--target", "macos", "--set", "OUT="+dir)
 	run(t, "swift", "run", "--package-path", dir)
 
 	const url = "https://example.org/downloads/CCatalog.xcframework.zip"
