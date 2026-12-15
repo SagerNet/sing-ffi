@@ -422,6 +422,9 @@ func (m *module) resolve(t types.Type, direction flow) (*value, error) {
 			if err != nil {
 				return nil, E.Cause(err, t, ".", member.Name())
 			}
+			if ft.hasObject() {
+				return nil, E.New("expected a plain value, got ", member.Type(), " in ", t, ".", member.Name())
+			}
 			v.fields = append(v.fields, field{member.Name(), ft})
 		}
 	case *types.Slice, *types.Array:

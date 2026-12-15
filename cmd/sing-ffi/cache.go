@@ -78,6 +78,13 @@ func checkBuild(ctx context.Context, job *project.Job, tools toolchain) (buildCa
 				continue
 			}
 			libraries[path] = true
+			info, err := os.Stat(path)
+			if err != nil {
+				return cache, err
+			}
+			if info.IsDir() {
+				continue
+			}
 			if err = hashFile(h, path); err != nil {
 				return cache, err
 			}
