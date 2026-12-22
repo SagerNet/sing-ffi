@@ -2,7 +2,6 @@ package native
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,7 +24,10 @@ func BuildTarget(ctx context.Context, output string, src *bind.Sources, index in
 		files = append(files, "sing_ffi_jni.go")
 		sources = append(sources, src.JNI)
 	}
-	replace := make(map[string]string)
+	replace, err := iosCPUFiles(ctx, work, job.Dir, env)
+	if err != nil {
+		return err
+	}
 	for i, filename := range files {
 		path := filepath.Join(work, filename)
 		if err = os.WriteFile(path, append([]byte("//go:build ignore\n\n"), sources[i]...), 0o644); err != nil {
@@ -33,12 +35,8 @@ func BuildTarget(ctx context.Context, output string, src *bind.Sources, index in
 		}
 		replace[filename] = path
 	}
-	overlay, err := json.Marshal(map[string]map[string]string{"Replace": replace})
+	overlayPath, err := writeOverlay(work, replace)
 	if err != nil {
-		return err
-	}
-	overlayPath := filepath.Join(work, "overlay.json")
-	if err = os.WriteFile(overlayPath, overlay, 0o644); err != nil {
 		return err
 	}
 	args := append([]string{"build", "-buildmode=" + job.BuildMode(), "-overlay=" + overlayPath, "-o", output}, selected.BuildFlags()...)
