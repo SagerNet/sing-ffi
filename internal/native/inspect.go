@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"hash"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -18,8 +19,24 @@ func Inspect(ctx context.Context, job *project.Job, envs [][]string, h hash.Hash
 	keys := make([][sha256.Size]byte, len(job.Builds))
 	for i, build := range job.Builds {
 		group.Go(func(procs string) error {
+			work, err := os.MkdirTemp("", "sing-ffi-go-")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(work)
+			replace, err := iosCPUFiles(ctx, work, job.Dir, envs[i])
+			if err != nil {
+				return err
+			}
 			args := []string{"list", "-deps", "-export", "-buildmode=" + job.BuildMode(), "-f", format}
 			args = append(args, build.BuildFlags()...)
+			if len(replace) > 0 {
+				overlay, err := writeOverlay(work, replace)
+				if err != nil {
+					return err
+				}
+				args = append(args, "-overlay="+overlay)
+			}
 			cmd := exec.CommandContext(ctx, "go", append(args, ".")...)
 			cmd.Dir = job.Dir
 			cmd.Env = append(cmd.Environ(), envs[i]...)
