@@ -5,7 +5,10 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"hash"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/sagernet/sing-ffi/internal/project"
@@ -13,12 +16,22 @@ import (
 )
 
 func Inspect(ctx context.Context, job *project.Job, envs [][]string, h hash.Hash) error {
+	work, err := os.MkdirTemp("", "sing-ffi-inspect-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(work)
 	group, ctx := NewGroup(ctx, len(job.Builds))
 	const format = `{{.ImportPath}} {{.BuildID}} {{.Module}}{{range .CgoLDFLAGS}}{{printf "\n\t%s" .}}{{end}}`
 	keys := make([][sha256.Size]byte, len(job.Builds))
 	for i, build := range job.Builds {
 		group.Go(func(procs string) error {
-			args := []string{"list", "-deps", "-export", "-buildmode=" + job.BuildMode(), "-f", format}
+			overlayPath := filepath.Join(work, strconv.Itoa(i)+".json")
+			err := project.WriteOverlay(overlayPath, build.Overlay)
+			if err != nil {
+				return err
+			}
+			args := []string{"list", "-deps", "-export", "-buildmode=" + job.BuildMode(), "-overlay=" + overlayPath, "-f", format}
 			args = append(args, build.BuildFlags()...)
 			cmd := exec.CommandContext(ctx, "go", append(args, ".")...)
 			cmd.Dir = job.Dir
@@ -41,7 +54,7 @@ func Inspect(ctx context.Context, job *project.Job, envs [][]string, h hash.Hash
 			return nil
 		})
 	}
-	if err := group.Wait(); err != nil {
+	if err = group.Wait(); err != nil {
 		return err
 	}
 	for i, key := range keys {
