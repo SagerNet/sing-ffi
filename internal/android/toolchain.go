@@ -74,6 +74,7 @@ func Resolve(job *project.Job) (*Toolchain, error) {
 	case p.MinSDK >= 23:
 		ldflags += ",--pack-dyn-relocs=android"
 	}
+	ldflags = strings.TrimSpace(os.Getenv("CGO_LDFLAGS") + " " + ldflags)
 	c := &Toolchain{job: job}
 	for _, build := range job.Builds {
 		arch := build.Target.Arch
