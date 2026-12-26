@@ -1,20 +1,20 @@
 package bind
 
 import (
-	"context"
+	"bytes"
 	"go/ast"
 	"go/format"
+	"go/importer"
+	"go/token"
 	"go/types"
+	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"unicode"
 
 	"github.com/sagernet/sing-ffi/internal/project"
 	E "github.com/sagernet/sing/common/exceptions"
-
-	"golang.org/x/tools/go/packages"
 )
 
 type Sources struct {
@@ -76,44 +76,23 @@ type value struct {
 	byteSlice        bool
 }
 
-func Generate(ctx context.Context, job *project.Job, env ...string) (*Sources, error) {
-	work, err := os.MkdirTemp("", "sing-ffi-bind-")
+func Generate(job *project.Job, build project.Build) (*Sources, error) {
+	loader := importer.ForCompiler(token.NewFileSet(), "gc", func(string) (io.ReadCloser, error) {
+		return os.Open(build.Export)
+	})
+	pkg, err := loader.Import(build.ImportPath)
 	if err != nil {
-		return nil, err
+		return nil, E.Cause(err, "import ", build.ImportPath)
 	}
-	defer os.RemoveAll(work)
-	overlayPath := filepath.Join(work, "overlay.json")
-	err = project.WriteOverlay(overlayPath, job.Builds[0].Overlay)
-	if err != nil {
-		return nil, err
-	}
-	flags := append(job.Builds[0].BuildFlags(), "-buildmode="+job.BuildMode(), "-overlay="+overlayPath)
-	pkgs, err := packages.Load(&packages.Config{
-		Context:    ctx,
-		BuildFlags: flags,
-		Dir:        job.Dir,
-		Mode:       packages.LoadSyntax,
-		Env:        append(os.Environ(), env...),
-	}, ".")
-	if err != nil {
-		return nil, E.Cause(err, "load Go package")
-	}
-	if len(pkgs) != 1 {
-		return nil, E.New("expected one Go package in ", job.Dir)
-	}
-	p := pkgs[0]
-	if len(p.Errors) > 0 {
-		return nil, p.Errors[0]
-	}
-	if p.Name == "main" {
+	if pkg.Name() == "main" {
 		return nil, E.New("cannot bind a main package")
 	}
 	m := module{
-		name: job.Name, pkg: p.Types, byType: make(map[string]*value),
+		name: job.Name, pkg: pkg, byType: make(map[string]*value),
 		javaPackage: job.Platform.JavaPackage, libName: job.Platform.LibName,
 		namespace: job.Platform.Namespace, entrypoint: job.Platform.Entrypoint,
 	}
-	if err := m.collect(p, job.Exclude); err != nil {
+	if err := m.collect(job.Exclude); err != nil {
 		return nil, err
 	}
 	src, err := format.Source(m.goSource())
@@ -134,6 +113,34 @@ func Generate(ctx context.Context, job *project.Job, env ...string) (*Sources, e
 		return nil, E.New("unknown target ", target)
 	}
 	return sources, nil
+}
+
+func (s *Sources) Compare(other *Sources) error {
+	for _, file := range []struct {
+		name string
+		a, b []byte
+	}{
+		{"Bindings.swift", s.Swift, other.Swift},
+		{s.Job.Name + ".kt", s.Kotlin, other.Kotlin},
+		{"Bindings.cs", s.CSharp, other.CSharp},
+		{"C" + s.Job.Name + ".h", s.Header, other.Header},
+		{"sing_ffi_jni.go", s.JNI, other.JNI},
+		{"sing_ffi_main.go", s.Go, other.Go},
+	} {
+		if bytes.Equal(file.a, file.b) {
+			continue
+		}
+		a, b := file.a, file.b
+		for n := 1; ; n++ {
+			left, restA, _ := bytes.Cut(a, []byte("\n"))
+			right, restB, _ := bytes.Cut(b, []byte("\n"))
+			if !bytes.Equal(left, right) || (restA == nil) != (restB == nil) {
+				return E.New(file.name, ":", n, "\n- ", string(left), "\n+ ", string(right))
+			}
+			a, b = restA, restB
+		}
+	}
+	return nil
 }
 
 func (m *module) hasAsync() bool {
@@ -161,8 +168,8 @@ func (f function) symbol() string {
 	return f.name
 }
 
-func (m *module) collect(p *packages.Package, exclude []string) error {
-	scope := p.Types.Scope()
+func (m *module) collect(exclude []string) error {
+	scope := m.pkg.Scope()
 	for _, symbol := range scope.Names() {
 		if !ast.IsExported(symbol) || slices.Contains(exclude, symbol) {
 			continue
@@ -183,7 +190,7 @@ func (m *module) collect(p *packages.Package, exclude []string) error {
 		}
 	}
 	if len(m.functions) == 0 {
-		return E.New("no exported functions in ", p.PkgPath)
+		return E.New("no exported functions in ", m.pkg.Path())
 	}
 
 	names := make(map[string]*value)

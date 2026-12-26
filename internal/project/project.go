@@ -91,6 +91,8 @@ func (j *Job) BuildMode() string {
 
 type Build struct {
 	Target     Target   `json:"target"`
+	ImportPath string   `json:"-"`
+	Export     string   `json:"-"`
 	CgoLDFLAGS []string `json:"-"`
 	Flags
 }

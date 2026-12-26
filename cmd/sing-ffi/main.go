@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/sing-ffi/internal/bind"
 	"github.com/sagernet/sing-ffi/internal/csharp"
 	"github.com/sagernet/sing-ffi/internal/jvm"
+	"github.com/sagernet/sing-ffi/internal/native"
 	"github.com/sagernet/sing-ffi/internal/project"
 	E "github.com/sagernet/sing/common/exceptions"
 
@@ -116,11 +117,27 @@ func runJob(ctx context.Context, job *project.Job) error {
 	if !job.Rebuild && cache.current() {
 		return nil
 	}
-	src, err := bind.Generate(ctx, job, tools.Environments()[0]...)
-	if err != nil {
+	sources := make([]*bind.Sources, len(job.Builds))
+	group, _ := native.NewGroup(ctx, len(job.Builds))
+	for i, build := range job.Builds {
+		group.Go(func(_ string) error {
+			src, err := bind.Generate(job, build)
+			if err != nil {
+				return E.Cause(err, "bind ", build.Target)
+			}
+			sources[i] = src
+			return nil
+		})
+	}
+	if err = group.Wait(); err != nil {
 		return err
 	}
-	err = tools.Build(ctx, src)
+	for i := 1; i < len(sources); i++ {
+		if err = sources[0].Compare(sources[i]); err != nil {
+			return E.Cause(err, "different bindings for ", job.Builds[0].Target, " and ", job.Builds[i].Target)
+		}
+	}
+	err = tools.Build(ctx, sources[0])
 	if err != nil {
 		return err
 	}
