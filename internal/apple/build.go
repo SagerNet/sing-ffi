@@ -84,10 +84,11 @@ func (c *Toolchain) buildXCFramework(ctx context.Context, work, artifact string,
 			links = append(links, lib.links...)
 		}
 		headers := filepath.Join(work, sdk, "Headers")
-		if err := os.MkdirAll(headers, 0o755); err != nil {
+		moduleDir := filepath.Join(headers, module)
+		if err := os.MkdirAll(moduleDir, 0o755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(filepath.Join(headers, module+".h"), src.Header, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(moduleDir, module+".h"), src.Header, 0o644); err != nil {
 			return err
 		}
 		var moduleMap strings.Builder
@@ -97,7 +98,7 @@ func (c *Toolchain) buildXCFramework(ctx context.Context, work, artifact string,
 			fmt.Fprintf(&moduleMap, "    %s\n", link)
 		}
 		moduleMap.WriteString("    export *\n}\n")
-		if err := os.WriteFile(filepath.Join(headers, "module.modulemap"), []byte(moduleMap.String()), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(moduleDir, "module.modulemap"), []byte(moduleMap.String()), 0o644); err != nil {
 			return err
 		}
 		archive := parts[0]
