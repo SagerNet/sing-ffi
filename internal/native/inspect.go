@@ -18,17 +18,16 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-func Inspect(ctx context.Context, job *project.Job, envs [][]string, h hash.Hash) error {
+func Inspect(ctx context.Context, job *project.Job, dists []*Dist, h hash.Hash) error {
 	work, err := os.MkdirTemp("", "sing-ffi-inspect-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(work)
-	group, ctx := NewGroup(ctx, len(job.Builds))
+	group, ctx := NewGroup(ctx, len(dists))
 	const fields = "ImportPath,BuildID,Module,Export,Match,Standard,CgoFiles,CXXFiles,SwigFiles,SwigCXXFiles"
-	keys := make([][]byte, len(job.Builds))
-	for i := range job.Builds {
-		build := &job.Builds[i]
+	keys := make([][]byte, len(dists))
+	for i, build := range dists {
 		group.Go(func(procs string) error {
 			overlayPath := filepath.Join(work, strconv.Itoa(i)+".json")
 			err := project.WriteOverlay(overlayPath, build.Overlay)
@@ -39,7 +38,7 @@ func Inspect(ctx context.Context, job *project.Job, envs [][]string, h hash.Hash
 			args = append(args, build.BuildFlags()...)
 			cmd := exec.CommandContext(ctx, "go", append(args, ".", "runtime/cgo")...)
 			cmd.Dir = job.Dir
-			cmd.Env = append(cmd.Environ(), envs[i]...)
+			cmd.Env = append(cmd.Environ(), build.Env...)
 			cmd.Env = append(cmd.Env, "GOMAXPROCS="+procs)
 			var stderr strings.Builder
 			cmd.Stderr = &stderr
@@ -58,13 +57,13 @@ func Inspect(ctx context.Context, job *project.Job, envs [][]string, h hash.Hash
 		return err
 	}
 	for i, key := range keys {
-		fmt.Fprintln(h, envs[i])
+		fmt.Fprintln(h, dists[i].Env)
 		h.Write(key)
 	}
 	return nil
 }
 
-func inspectPackages(build *project.Build, output []byte, apple bool) ([]byte, error) {
+func inspectPackages(build *Dist, output []byte, apple bool) ([]byte, error) {
 	digest := sha256.New()
 	packages := json.NewDecoder(bytes.NewReader(output))
 	var flags []string

@@ -53,10 +53,10 @@ func init() {
 }
 
 type toolchain interface {
-	Environments() [][]string
+	Dists() []*native.Dist
 	Tools(ctx context.Context) ([]string, error)
 	Outputs() []string
-	Build(ctx context.Context, src *bind.Sources) error
+	Build(ctx context.Context) error
 }
 
 func build(cmd *cobra.Command, args []string) error {
@@ -86,15 +86,22 @@ func build(cmd *cobra.Command, args []string) error {
 	for i := range projectJobs {
 		job := &projectJobs[i]
 		job.Rebuild = rebuild
-		if err = runJob(cmd.Context(), job); err != nil {
+		outputs, err := runJob(cmd.Context(), job)
+		if err != nil {
 			return E.Cause(err, job.Platform.ID)
 		}
-		cmd.Println(job.Platform.Output)
+		if job.Platform.Format == "aar" {
+			for _, output := range outputs {
+				cmd.Println(output)
+			}
+		} else {
+			cmd.Println(job.Platform.Output)
+		}
 	}
 	return nil
 }
 
-func runJob(ctx context.Context, job *project.Job) error {
+func runJob(ctx context.Context, job *project.Job) ([]string, error) {
 	var tools toolchain
 	var err error
 	switch job.Platform.Type {
@@ -108,40 +115,40 @@ func runJob(ctx context.Context, job *project.Job) error {
 		tools, err = csharp.Resolve(job)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	cache, err := checkBuild(ctx, job, tools)
+	dists := tools.Dists()
+	cache, err := checkBuild(ctx, job, tools, dists)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if !job.Rebuild && cache.current() {
-		return nil
+		return cache.previous.Outputs, nil
 	}
-	sources := make([]*bind.Sources, len(job.Builds))
-	group, _ := native.NewGroup(ctx, len(job.Builds))
-	for i, build := range job.Builds {
+	group, _ := native.NewGroup(ctx, len(dists))
+	for _, dist := range dists {
 		group.Go(func(_ string) error {
-			src, err := bind.Generate(job, build)
+			src, err := bind.Generate(job, dist.ImportPath, dist.Export)
 			if err != nil {
-				return E.Cause(err, "bind ", build.Target)
+				return E.Cause(err, "bind ", dist.Target)
 			}
-			sources[i] = src
+			dist.Sources = src
 			return nil
 		})
 	}
 	if err = group.Wait(); err != nil {
-		return err
+		return nil, err
 	}
-	for i := 1; i < len(sources); i++ {
-		if err = sources[0].Compare(sources[i]); err != nil {
-			return E.Cause(err, "different bindings for ", job.Builds[0].Target, " and ", job.Builds[i].Target)
+	if err = tools.Build(ctx); err != nil {
+		return nil, err
+	}
+	outputs := tools.Outputs()
+	if cleaner, ok := tools.(interface{ RemoveObsolete([]string) error }); ok {
+		if err = cleaner.RemoveObsolete(cache.previous.Outputs); err != nil {
+			return nil, err
 		}
 	}
-	err = tools.Build(ctx, sources[0])
-	if err != nil {
-		return err
-	}
-	return cache.save()
+	return outputs, cache.save(outputs)
 }
 
 func main() {

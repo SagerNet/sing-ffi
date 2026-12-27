@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/sagernet/sing-ffi/internal/native"
 	"github.com/sagernet/sing-ffi/internal/project"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -17,15 +18,15 @@ import (
 
 type Toolchain struct {
 	job       *project.Job
-	targets   []target
+	targets   []*target
 	platforms string
 }
 
 type target struct {
-	label string
-	sdk   string
-	cpu   string
-	env   []string
+	native.Dist
+	condition string
+	sdk       string
+	cpu       string
 }
 
 var versionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+(\.[0-9]+)?$`)
@@ -40,7 +41,7 @@ func Resolve(job *project.Job) (*Toolchain, error) {
 		"ios":   {"iOS", "ios", "iphoneos", "iphonesimulator", p.IOSVersion},
 		"tvos":  {"tvOS", "ios", "appletvos", "appletvsimulator", p.TVOSVersion},
 	}
-	var targets []target
+	var targets []*target
 	var platforms []string
 	for _, build := range job.Builds {
 		t := build.Target
@@ -67,13 +68,22 @@ func Resolve(job *project.Job) (*Toolchain, error) {
 			"GOOS=" + system.goos, "GOARCH=" + t.Arch, "CGO_ENABLED=1",
 			"CC=" + compiler + " -target " + triple, "CXX=" + compiler + "++ -target " + triple,
 		}
-		targets = append(targets, target{t.String(), sdk, cpu, env})
+		condition := "os(" + system.name + ") && arch(" + cpu + ")"
+		if t.Simulator {
+			condition += " && targetEnvironment(simulator)"
+		} else if system.simulator != "" {
+			condition += " && !targetEnvironment(simulator)"
+			if t.OS == "ios" {
+				condition += " && !targetEnvironment(macCatalyst)"
+			}
+		}
+		targets = append(targets, &target{native.Dist{Build: build, Env: env}, condition, sdk, cpu})
 	}
 	return &Toolchain{job, targets, strings.Join(platforms, ", ")}, nil
 }
 
-func (c *Toolchain) Environments() [][]string {
-	return common.Map(c.targets, func(t target) []string { return t.env })
+func (c *Toolchain) Dists() []*native.Dist {
+	return common.Map(c.targets, func(t *target) *native.Dist { return &t.Dist })
 }
 
 func (c *Toolchain) Tools(ctx context.Context) ([]string, error) {
