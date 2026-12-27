@@ -119,32 +119,34 @@ private func _dispatch(
     _ user: UInt, _ method: Int32, _ data: UnsafeMutableRawPointer?, _ size: Int,
     _ result: UnsafeMutablePointer<%[1]sResult>?
 ) {
-    let callback = Unmanaged<_Callback>.fromOpaque(UnsafeRawPointer(bitPattern: user)!)
-    if method == -1 {
-        callback.takeRetainedValue().cancelAll()
-        return
-    }
-    if method == -2 {
-        guard let data, size >= MemoryLayout<UInt64>.size else { return }
+    autoreleasepool {
+        let callback = Unmanaged<_Callback>.fromOpaque(UnsafeRawPointer(bitPattern: user)!)
+        if method == -1 {
+            callback.takeRetainedValue().cancelAll()
+            return
+        }
+        if method == -2 {
+            guard let data, size >= MemoryLayout<UInt64>.size else { return }
+            var request = _Output(bytes: UnsafeRawBufferPointer(start: data, count: size))
+            callback.takeUnretainedValue().cancel(request.integer(UInt64.self))
+            return
+        }
+        guard let result else { return }
+        let target = callback.takeUnretainedValue()
         var request = _Output(bytes: UnsafeRawBufferPointer(start: data, count: size))
-        callback.takeUnretainedValue().cancel(request.integer(UInt64.self))
-        return
-    }
-    guard let result else { return }
-    let target = callback.takeUnretainedValue()
-    var request = _Output(bytes: UnsafeRawBufferPointer(start: data, count: size))
-    var response = _Input()
-    do {
-        try target.invoke(target, method, &request, &response)
-    } catch {
-        result.pointee.failed = response.fail(error)
-    }
-    response.bytes.withUnsafeBytes { bytes in
-        guard !bytes.isEmpty else { return }
-        let data = ffi_%[1]s_alloc(bytes.count)!
-        data.copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
-        result.pointee.data = data
-        result.pointee.size = bytes.count
+        var response = _Input()
+        do {
+            try target.invoke(target, method, &request, &response)
+        } catch {
+            result.pointee.failed = response.fail(error)
+        }
+        response.bytes.withUnsafeBytes { bytes in
+            guard !bytes.isEmpty else { return }
+            let data = ffi_%[1]s_alloc(bytes.count)!
+            data.copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+            result.pointee.data = data
+            result.pointee.size = bytes.count
+        }
     }
 }
 `, m.name)
@@ -164,25 +166,27 @@ private func _dispatch(
     _ user: UInt, _ method: Int32, _ data: UnsafeMutableRawPointer?, _ size: Int,
     _ result: UnsafeMutablePointer<%[1]sResult>?
 ) {
-    let callback = Unmanaged<_Callback>.fromOpaque(UnsafeRawPointer(bitPattern: user)!)
-    if method == -1 {
-        callback.release()
-        return
-    }
-    guard let result else { return }
-    var request = _Output(bytes: UnsafeRawBufferPointer(start: data, count: size))
-    var response = _Input()
-    do {
-        try callback.takeUnretainedValue().invoke(method, &request, &response)
-    } catch {
-        result.pointee.failed = response.fail(error)
-    }
-    response.bytes.withUnsafeBytes { bytes in
-        guard !bytes.isEmpty else { return }
-        let data = ffi_%[1]s_alloc(bytes.count)!
-        data.copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
-        result.pointee.data = data
-        result.pointee.size = bytes.count
+    autoreleasepool {
+        let callback = Unmanaged<_Callback>.fromOpaque(UnsafeRawPointer(bitPattern: user)!)
+        if method == -1 {
+            callback.release()
+            return
+        }
+        guard let result else { return }
+        var request = _Output(bytes: UnsafeRawBufferPointer(start: data, count: size))
+        var response = _Input()
+        do {
+            try callback.takeUnretainedValue().invoke(method, &request, &response)
+        } catch {
+            result.pointee.failed = response.fail(error)
+        }
+        response.bytes.withUnsafeBytes { bytes in
+            guard !bytes.isEmpty else { return }
+            let data = ffi_%[1]s_alloc(bytes.count)!
+            data.copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
+            result.pointee.data = data
+            result.pointee.size = bytes.count
+        }
     }
 }
 `, m.name)
