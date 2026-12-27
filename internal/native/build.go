@@ -12,22 +12,29 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-func BuildTarget(ctx context.Context, output string, src *bind.Sources, index int, env ...string) error {
-	job := src.Job
-	selected := job.Builds[index]
+type Dist struct {
+	project.Build
+	Env        []string
+	ImportPath string
+	Export     string
+	CgoLDFLAGS []string
+	Sources    *bind.Sources
+}
+
+func (d *Dist) Compile(ctx context.Context, job *project.Job, output, procs string) error {
 	work, err := os.MkdirTemp("", "sing-ffi-go-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(work)
 	files := []string{"sing_ffi_main.go"}
-	sources := [][]byte{src.Go}
-	if len(src.JNI) != 0 {
+	sources := [][]byte{d.Sources.Go}
+	if len(d.Sources.JNI) != 0 {
 		files = append(files, "sing_ffi_jni.go")
-		sources = append(sources, src.JNI)
+		sources = append(sources, d.Sources.JNI)
 	}
 	replace := make(map[string]string)
-	maps.Copy(replace, selected.Overlay)
+	maps.Copy(replace, d.Overlay)
 	for i, filename := range files {
 		path := filepath.Join(work, filename)
 		if err = os.WriteFile(path, append([]byte("//go:build ignore\n\n"), sources[i]...), 0o644); err != nil {
@@ -39,14 +46,14 @@ func BuildTarget(ctx context.Context, output string, src *bind.Sources, index in
 	if err = project.WriteOverlay(overlayPath, replace); err != nil {
 		return err
 	}
-	args := append([]string{"build", "-buildmode=" + job.BuildMode(), "-overlay=" + overlayPath, "-o", output}, selected.BuildFlags()...)
+	args := append([]string{"build", "-buildmode=" + job.BuildMode(), "-overlay=" + overlayPath, "-o", output}, d.BuildFlags()...)
 	if job.Rebuild {
 		args = append(args, "-a")
 	}
 	build := exec.CommandContext(ctx, "go", append(args, files...)...)
 	build.Dir = job.Dir
-	build.Env = append(build.Environ(), "CGO_ENABLED=1", "ZERO_AR_DATE=1")
-	build.Env = append(build.Env, env...)
+	build.Env = append(build.Environ(), d.Env...)
+	build.Env = append(build.Env, "ZERO_AR_DATE=1", "GOMAXPROCS="+procs)
 	if log, err := build.CombinedOutput(); err != nil {
 		return E.Cause(err, "build Go ", job.BuildMode(), ": ", string(log))
 	}

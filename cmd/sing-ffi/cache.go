@@ -19,16 +19,21 @@ import (
 )
 
 type buildCache struct {
-	path    string
-	inputs  []byte
-	outputs []string
+	path     string
+	inputs   []byte
+	previous buildStamp
 }
 
-func checkBuild(ctx context.Context, job *project.Job, tools toolchain) (buildCache, error) {
-	cache := buildCache{outputs: tools.Outputs()}
-	envs := tools.Environments()
+type buildStamp struct {
+	Inputs  []byte
+	Outputs []string
+	Digest  []byte
+}
+
+func checkBuild(ctx context.Context, job *project.Job, tools toolchain, dists []*native.Dist) (buildCache, error) {
+	var cache buildCache
 	h := sha256.New()
-	err := native.Inspect(ctx, job, envs, h)
+	err := native.Inspect(ctx, job, dists, h)
 	if err != nil {
 		return cache, err
 	}
@@ -72,7 +77,7 @@ func checkBuild(ctx context.Context, job *project.Job, tools toolchain) (buildCa
 	}
 
 	libraries := make(map[string]bool)
-	for _, build := range job.Builds {
+	for _, build := range dists {
 		for _, path := range build.CgoLDFLAGS {
 			if !filepath.IsAbs(path) || libraries[path] {
 				continue
@@ -91,7 +96,12 @@ func checkBuild(ctx context.Context, job *project.Job, tools toolchain) (buildCa
 		}
 	}
 	cache.inputs = h.Sum(nil)
-	cache.path = filepath.Join(root, "sing-ffi", fmt.Sprintf("%x", sha256.Sum256([]byte(cache.outputs[0]))))
+	cache.path = filepath.Join(root, "sing-ffi", fmt.Sprintf("%x", sha256.Sum256([]byte(tools.Outputs()[0]))))
+	if data, err := os.ReadFile(cache.path); err == nil {
+		if json.Unmarshal(data, &cache.previous) != nil {
+			cache.previous = buildStamp{}
+		}
+	}
 	return cache, nil
 }
 
@@ -105,9 +115,9 @@ func hashFile(h hash.Hash, path string) error {
 	return err
 }
 
-func (c buildCache) fingerprint() []byte {
+func fingerprint(outputs []string) []byte {
 	h := sha256.New()
-	for _, output := range c.outputs {
+	for _, output := range outputs {
 		err := filepath.WalkDir(output, func(path string, d fs.DirEntry, err error) error {
 			if err != nil || d.IsDir() {
 				return err
@@ -119,22 +129,25 @@ func (c buildCache) fingerprint() []byte {
 			return nil
 		}
 	}
-	return h.Sum(c.inputs)
+	return h.Sum(nil)
 }
 
 func (c buildCache) current() bool {
-	stamp, err := os.ReadFile(c.path)
-	return err == nil && bytes.HasPrefix(stamp, c.inputs) && bytes.Equal(stamp, c.fingerprint())
+	stamp := c.previous
+	return bytes.Equal(c.inputs, stamp.Inputs) && len(stamp.Outputs) > 0 && len(stamp.Digest) > 0 && bytes.Equal(stamp.Digest, fingerprint(stamp.Outputs))
 }
 
-func (c buildCache) save() error {
-	stamp := c.fingerprint()
-	if stamp == nil {
+func (c buildCache) save(outputs []string) error {
+	stamp := buildStamp{Inputs: c.inputs, Outputs: outputs, Digest: fingerprint(outputs)}
+	if stamp.Digest == nil {
 		return E.New("missing build outputs")
 	}
-	err := os.MkdirAll(filepath.Dir(c.path), 0o700)
+	data, err := json.Marshal(stamp)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(c.path, stamp, 0o600)
+	if err = os.MkdirAll(filepath.Dir(c.path), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(c.path, data, 0o600)
 }

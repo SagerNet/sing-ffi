@@ -1,6 +1,7 @@
 package apple
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"maps"
@@ -12,10 +13,11 @@ import (
 
 	"github.com/sagernet/sing-ffi/internal/bind"
 	"github.com/sagernet/sing-ffi/internal/native"
+	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
-func (c *Toolchain) Build(ctx context.Context, src *bind.Sources) error {
+func (c *Toolchain) Build(ctx context.Context) error {
 	name, output := c.job.Name, c.job.Platform.Output
 	err := os.MkdirAll(output, 0o755)
 	if err != nil {
@@ -28,7 +30,7 @@ func (c *Toolchain) Build(ctx context.Context, src *bind.Sources) error {
 	defer os.RemoveAll(work)
 	framework := "C" + name + ".xcframework"
 	artifact := filepath.Join(work, framework)
-	if err = c.buildXCFramework(ctx, work, artifact, src); err != nil {
+	if err = c.buildXCFramework(ctx, work, artifact); err != nil {
 		return err
 	}
 
@@ -36,7 +38,7 @@ func (c *Toolchain) Build(ctx context.Context, src *bind.Sources) error {
 	if err = os.MkdirAll(sources, 0o755); err != nil {
 		return err
 	}
-	if err = os.WriteFile(filepath.Join(sources, "Bindings.swift"), src.Swift, 0o644); err != nil {
+	if err = os.WriteFile(filepath.Join(sources, "Bindings.swift"), swiftBindings(c.targets), 0o644); err != nil {
 		return err
 	}
 	if err = os.WriteFile(filepath.Join(output, "Package.swift"), swiftManifest(name, c.platforms, "", ""), 0o644); err != nil {
@@ -49,27 +51,46 @@ func (c *Toolchain) Build(ctx context.Context, src *bind.Sources) error {
 	return os.Rename(artifact, target)
 }
 
-func (c *Toolchain) buildXCFramework(ctx context.Context, work, artifact string, src *bind.Sources) error {
-	type library struct {
-		path  string
-		links []string
+func swiftBindings(targets []*target) []byte {
+	variants := bind.Variants(targets, func(t *target) []byte { return t.Sources.Swift })
+	if len(variants) == 1 {
+		return variants[0].Source
 	}
+	var b bytes.Buffer
+	directive := "#if"
+	for _, variant := range variants {
+		conditions := common.Map(variant.Targets, func(t *target) string { return "(" + t.condition + ")" })
+		fmt.Fprintln(&b, directive, strings.Join(conditions, " || "))
+		b.Write(variant.Source)
+		directive = "#elseif"
+	}
+	b.WriteString("#else\n#error(\"Unsupported target\")\n#endif\n")
+	return b.Bytes()
+}
+
+type library struct {
+	*target
+	path  string
+	links []string
+}
+
+func (c *Toolchain) buildXCFramework(ctx context.Context, work, artifact string) error {
 	module := "C" + c.job.Name
 	archives := make(map[string][]*library)
 	builds, buildCtx := native.NewGroup(ctx, len(c.targets))
-	for i, t := range c.targets {
-		lib := &library{path: filepath.Join(work, t.label, "lib"+module+".a")}
+	for _, t := range c.targets {
+		lib := &library{target: t, path: filepath.Join(work, t.Target.String(), "lib"+module+".a")}
 		archives[t.sdk] = append(archives[t.sdk], lib)
 		builds.Go(func(procs string) error {
-			env := append(t.env, "GOMAXPROCS="+procs)
-			if err := native.BuildTarget(buildCtx, lib.path, src, i, env...); err != nil {
-				return E.Cause(err, "build ", t.label)
+			if err := t.Compile(buildCtx, c.job, lib.path, procs); err != nil {
+				return E.Cause(err, "build ", t.Target)
 			}
-			links, err := linkDependencies(buildCtx, c.job.Dir, lib.path, t.cpu, c.job.Builds[i].CgoLDFLAGS)
+			links, err := linkDependencies(buildCtx, c.job.Dir, lib.path, t.cpu, t.CgoLDFLAGS)
 			if err != nil {
-				return E.Cause(err, "link dependencies for ", t.label)
+				return E.Cause(err, "link dependencies for ", t.Target)
 			}
-			lib.links = links
+			slices.Sort(links)
+			lib.links = slices.Compact(links)
 			return nil
 		})
 	}
@@ -78,27 +99,10 @@ func (c *Toolchain) buildXCFramework(ctx context.Context, work, artifact string,
 	}
 	args := []string{"-create-xcframework"}
 	for _, sdk := range slices.Sorted(maps.Keys(archives)) {
-		var parts, links []string
-		for _, lib := range archives[sdk] {
-			parts = append(parts, lib.path)
-			links = append(links, lib.links...)
-		}
+		libraries := archives[sdk]
+		parts := common.Map(libraries, func(lib *library) string { return lib.path })
 		headers := filepath.Join(work, sdk, "Headers")
-		moduleDir := filepath.Join(headers, module)
-		if err := os.MkdirAll(moduleDir, 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(moduleDir, module+".h"), src.Header, 0o644); err != nil {
-			return err
-		}
-		var moduleMap strings.Builder
-		fmt.Fprintf(&moduleMap, "module %[1]s {\n    header \"%[1]s.h\"\n", module)
-		slices.Sort(links)
-		for _, link := range slices.Compact(links) {
-			fmt.Fprintf(&moduleMap, "    %s\n", link)
-		}
-		moduleMap.WriteString("    export *\n}\n")
-		if err := os.WriteFile(filepath.Join(moduleDir, "module.modulemap"), []byte(moduleMap.String()), 0o644); err != nil {
+		if err := writeHeaders(headers, module, libraries); err != nil {
 			return err
 		}
 		archive := parts[0]
@@ -116,4 +120,39 @@ func (c *Toolchain) buildXCFramework(ctx context.Context, work, artifact string,
 		return E.Cause(err, "create XCFramework: ", string(log))
 	}
 	return nil
+}
+
+func writeHeaders(headers, module string, libraries []*library) error {
+	dir := filepath.Join(headers, module)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	var moduleMap strings.Builder
+	writeModule := func(name string, header []byte, links []string) error {
+		fmt.Fprintf(&moduleMap, "module %[1]s {\n    header \"%[1]s.h\"\n", name)
+		for _, link := range links {
+			fmt.Fprintf(&moduleMap, "    %s\n", link)
+		}
+		moduleMap.WriteString("    export *\n}\n")
+		return os.WriteFile(filepath.Join(dir, name+".h"), header, 0o644)
+	}
+	header, links := libraries[0].Sources.Header, libraries[0].links
+	if slices.ContainsFunc(libraries[1:], func(lib *library) bool {
+		return !bytes.Equal(header, lib.Sources.Header) || !slices.Equal(links, lib.links)
+	}) {
+		var selector bytes.Buffer
+		selector.WriteString("#pragma once\n")
+		for _, lib := range libraries {
+			name := module + "_" + lib.cpu
+			if err := writeModule(name, lib.Sources.Header, lib.links); err != nil {
+				return err
+			}
+			fmt.Fprintf(&selector, "#if defined(__%s__)\n#include \"%s.h\"\n#endif\n", lib.cpu, name)
+		}
+		header, links = selector.Bytes(), nil
+	}
+	if err := writeModule(module, header, links); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "module.modulemap"), []byte(moduleMap.String()), 0o644)
 }

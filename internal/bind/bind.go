@@ -1,7 +1,6 @@
 package bind
 
 import (
-	"bytes"
 	"go/ast"
 	"go/format"
 	"go/importer"
@@ -18,7 +17,6 @@ import (
 )
 
 type Sources struct {
-	Job                 *project.Job
 	Async, Callbacks    bool
 	AsyncCallbacks      bool
 	Go, Header, Swift   []byte
@@ -76,13 +74,13 @@ type value struct {
 	byteSlice        bool
 }
 
-func Generate(job *project.Job, build project.Build) (*Sources, error) {
+func Generate(job *project.Job, importPath, export string) (*Sources, error) {
 	loader := importer.ForCompiler(token.NewFileSet(), "gc", func(string) (io.ReadCloser, error) {
-		return os.Open(build.Export)
+		return os.Open(export)
 	})
-	pkg, err := loader.Import(build.ImportPath)
+	pkg, err := loader.Import(importPath)
 	if err != nil {
-		return nil, E.Cause(err, "import ", build.ImportPath)
+		return nil, E.Cause(err, "import ", importPath)
 	}
 	if pkg.Name() == "main" {
 		return nil, E.New("cannot bind a main package")
@@ -99,7 +97,7 @@ func Generate(job *project.Job, build project.Build) (*Sources, error) {
 	if err != nil {
 		return nil, E.Cause(err, "format Go bindings")
 	}
-	sources := &Sources{Job: job, Async: m.hasAsync(), Callbacks: m.hasCallbacks(), AsyncCallbacks: m.hasAsyncCallbacks(), Go: src}
+	sources := &Sources{Async: m.hasAsync(), Callbacks: m.hasCallbacks(), AsyncCallbacks: m.hasAsyncCallbacks(), Go: src}
 	switch target := job.Platform.Binding(); target {
 	case "swift":
 		sources.Swift = m.swiftSource()
@@ -113,34 +111,6 @@ func Generate(job *project.Job, build project.Build) (*Sources, error) {
 		return nil, E.New("unknown target ", target)
 	}
 	return sources, nil
-}
-
-func (s *Sources) Compare(other *Sources) error {
-	for _, file := range []struct {
-		name string
-		a, b []byte
-	}{
-		{"Bindings.swift", s.Swift, other.Swift},
-		{s.Job.Name + ".kt", s.Kotlin, other.Kotlin},
-		{"Bindings.cs", s.CSharp, other.CSharp},
-		{"C" + s.Job.Name + ".h", s.Header, other.Header},
-		{"sing_ffi_jni.go", s.JNI, other.JNI},
-		{"sing_ffi_main.go", s.Go, other.Go},
-	} {
-		if bytes.Equal(file.a, file.b) {
-			continue
-		}
-		a, b := file.a, file.b
-		for n := 1; ; n++ {
-			left, restA, _ := bytes.Cut(a, []byte("\n"))
-			right, restB, _ := bytes.Cut(b, []byte("\n"))
-			if !bytes.Equal(left, right) || (restA == nil) != (restB == nil) {
-				return E.New(file.name, ":", n, "\n- ", string(left), "\n+ ", string(right))
-			}
-			a, b = restA, restB
-		}
-	}
-	return nil
 }
 
 func (m *module) hasAsync() bool {
@@ -188,9 +158,6 @@ func (m *module) collect(exclude []string) error {
 			}
 			m.functions = append(m.functions, f)
 		}
-	}
-	if len(m.functions) == 0 {
-		return E.New("no exported functions in ", m.pkg.Path())
 	}
 
 	names := make(map[string]*value)

@@ -6,17 +6,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
-	"github.com/sagernet/sing-ffi/internal/bind"
 	"github.com/sagernet/sing-ffi/internal/native"
 	"github.com/sagernet/sing-ffi/internal/project"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
 type Toolchain struct {
-	job *project.Job
-	env []string
+	job  *project.Job
+	dist native.Dist
 }
 
 func Resolve(ctx context.Context, job *project.Job) (*Toolchain, error) {
@@ -43,11 +43,11 @@ func Resolve(ctx context.Context, job *project.Job) (*Toolchain, error) {
 	}
 	flags := os.Getenv("CGO_CPPFLAGS") + " \"-I" + include + "\" \"-I" + filepath.Join(include, platform) + "\""
 	env := []string{"GOOS=" + runtime.GOOS, "GOARCH=" + runtime.GOARCH, "CGO_ENABLED=1", "CGO_CPPFLAGS=" + flags}
-	return &Toolchain{job, env}, nil
+	return &Toolchain{job, native.Dist{Build: job.Builds[0], Env: env}}, nil
 }
 
-func (c *Toolchain) Environments() [][]string {
-	return [][]string{c.env}
+func (c *Toolchain) Dists() []*native.Dist {
+	return []*native.Dist{&c.dist}
 }
 
 func (c *Toolchain) Tools(context.Context) ([]string, error) {
@@ -71,7 +71,7 @@ func (c *Toolchain) library() string {
 	}
 }
 
-func (c *Toolchain) Build(ctx context.Context, src *bind.Sources) error {
+func (c *Toolchain) Build(ctx context.Context) error {
 	output := c.job.Platform.Output
 	err := os.MkdirAll(output, 0o755)
 	if err != nil {
@@ -84,10 +84,10 @@ func (c *Toolchain) Build(ctx context.Context, src *bind.Sources) error {
 	defer os.RemoveAll(work)
 	library := c.library()
 	artifact := filepath.Join(work, library)
-	if err = native.BuildTarget(ctx, artifact, src, 0, c.env...); err != nil {
+	if err = c.dist.Compile(ctx, c.job, artifact, strconv.Itoa(runtime.GOMAXPROCS(0))); err != nil {
 		return err
 	}
-	if err = os.WriteFile(filepath.Join(output, c.job.Name+".kt"), src.Kotlin, 0o644); err != nil {
+	if err = os.WriteFile(filepath.Join(output, c.job.Name+".kt"), c.dist.Sources.Kotlin, 0o644); err != nil {
 		return err
 	}
 	return os.Rename(artifact, filepath.Join(output, library))

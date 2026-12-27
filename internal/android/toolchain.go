@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/sagernet/sing-ffi/internal/jvm"
+	"github.com/sagernet/sing-ffi/internal/native"
 	"github.com/sagernet/sing-ffi/internal/project"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -25,12 +26,14 @@ var coordinate = regexp.MustCompile(`^[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)*$`)
 
 type Toolchain struct {
 	job     *project.Job
-	targets []target
+	targets []*target
+	split   bool
 }
 
 type target struct {
-	abi string
-	env []string
+	native.Dist
+	abi     string
+	classes string
 }
 
 var targets = map[string]struct{ abi, triple string }{
@@ -89,13 +92,13 @@ func Resolve(job *project.Job) (*Toolchain, error) {
 		if arch == "arm" {
 			env = append(env, "GOARM=7")
 		}
-		c.targets = append(c.targets, target{t.abi, env})
+		c.targets = append(c.targets, &target{Dist: native.Dist{Build: build, Env: env}, abi: t.abi})
 	}
 	return c, nil
 }
 
-func (c *Toolchain) Environments() [][]string {
-	return common.Map(c.targets, func(t target) []string { return t.env })
+func (c *Toolchain) Dists() []*native.Dist {
+	return common.Map(c.targets, func(t *target) *native.Dist { return &t.Dist })
 }
 
 func (c *Toolchain) Tools(context.Context) ([]string, error) {
@@ -106,20 +109,59 @@ func (c *Toolchain) Tools(context.Context) ([]string, error) {
 	return []string{"kotlinc", "java", jar, filepath.Join(filepath.Dir(jar), "kotlin-compiler.jar")}, nil
 }
 
-func (c *Toolchain) Outputs() []string {
-	path := c.artifact()
-	if c.job.Platform.Format == "maven" {
-		return []string{path, strings.TrimSuffix(path, ".aar") + ".pom"}
-	}
-	return []string{path}
+type artifact struct {
+	aar, id string
 }
 
-func (c *Toolchain) artifact() string {
+func (c *Toolchain) artifact(abi string) artifact {
 	p := c.job.Platform
-	if p.Format == "maven" {
-		return filepath.Join(p.Output, strings.ReplaceAll(p.Group, ".", "/"), p.ArtifactID, p.Version, p.ArtifactID+"-"+p.Version+".aar")
+	suffix := ""
+	if abi != "" {
+		suffix = "-" + abi
 	}
-	return p.Output
+	if p.Format == "maven" {
+		id := p.ArtifactID + suffix
+		return artifact{filepath.Join(p.Output, strings.ReplaceAll(p.Group, ".", "/"), id, p.Version, id+"-"+p.Version+".aar"), id}
+	}
+	return artifact{strings.TrimSuffix(p.Output, ".aar") + suffix + ".aar", ""}
+}
+
+func (a artifact) files() []string {
+	if a.id != "" {
+		return []string{a.aar, strings.TrimSuffix(a.aar, ".aar") + ".pom"}
+	}
+	return []string{a.aar}
+}
+
+func (c *Toolchain) Outputs() []string {
+	if !c.split {
+		return c.artifact("").files()
+	}
+	var outputs []string
+	for _, t := range c.targets {
+		outputs = append(outputs, c.artifact(t.abi).files()...)
+	}
+	return outputs
+}
+
+func (c *Toolchain) RemoveObsolete(previous []string) error {
+	outputs := c.Outputs()
+	obsolete := c.artifact("").files()
+	for _, t := range targets {
+		for _, file := range c.artifact(t.abi).files() {
+			if slices.Contains(previous, file) {
+				obsolete = append(obsolete, file)
+			}
+		}
+	}
+	for _, path := range obsolete {
+		if !slices.Contains(outputs, path) {
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func ndkRoot(version string) (string, error) {

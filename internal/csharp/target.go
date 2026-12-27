@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 
+	"github.com/sagernet/sing-ffi/internal/native"
 	"github.com/sagernet/sing-ffi/internal/project"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
@@ -15,13 +17,14 @@ import (
 
 type Toolchain struct {
 	job     *project.Job
-	targets []target
+	targets []*target
 	zig     bool
+	split   bool
 }
 
 type target struct {
-	name, rid, library string
-	env                []string
+	native.Dist
+	rid, library string
 }
 
 var (
@@ -69,7 +72,7 @@ func Resolve(job *project.Job) (*Toolchain, error) {
 		if len(job.Builds) > 1 {
 			file = "runtimes/" + rid + "/native/" + file
 		}
-		c.targets = append(c.targets, target{name: t.String(), rid: rid, library: file, env: env})
+		c.targets = append(c.targets, &target{native.Dist{Build: build, Env: env}, rid, file})
 	}
 	if c.zig {
 		if _, err := exec.LookPath("zig"); err != nil {
@@ -79,8 +82,8 @@ func Resolve(job *project.Job) (*Toolchain, error) {
 	return c, nil
 }
 
-func (c *Toolchain) Environments() [][]string {
-	return common.Map(c.targets, func(t target) []string { return t.env })
+func (c *Toolchain) Dists() []*native.Dist {
+	return common.Map(c.targets, func(t *target) *native.Dist { return &t.Dist })
 }
 
 func (c *Toolchain) Tools(context.Context) ([]string, error) {
@@ -99,9 +102,15 @@ func (c *Toolchain) Outputs() []string {
 	if p.Format == "nuget" {
 		return []string{filepath.Join(p.Output, p.PackageID+"."+p.Version+".nupkg")}
 	}
-	outputs := []string{filepath.Join(p.Output, "Bindings.cs"), filepath.Join(p.Output, c.job.Name+".csproj")}
-	for _, t := range c.targets {
-		outputs = append(outputs, filepath.Join(p.Output, t.library))
+	outputs := []string{filepath.Join(p.Output, c.job.Name+".csproj")}
+	if c.split {
+		outputs = append(outputs, filepath.Join(p.Output, p.PackageID+".targets"))
+	} else {
+		outputs = append(outputs, filepath.Join(p.Output, "Bindings.cs"))
 	}
-	return outputs
+	if len(c.targets) > 1 {
+		return append(outputs, filepath.Join(p.Output, "runtimes"))
+	}
+	library := filepath.Join(p.Output, c.targets[0].library)
+	return append(outputs, library, strings.TrimSuffix(library, filepath.Ext(library))+".h")
 }

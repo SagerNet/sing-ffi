@@ -77,7 +77,11 @@ func (m *module) goSource() []byte {
 	if slices.ContainsFunc(m.values, func(v *value) bool { return v.kind == types.Float32 || v.kind == types.Float64 }) {
 		b.WriteString("\"math\"\n")
 	}
-	fmt.Fprintf(&b, "target %q\n)\n", m.pkg.Path())
+	alias := "target"
+	if len(m.functions) == 0 {
+		alias = "_"
+	}
+	fmt.Fprintf(&b, "%s %q\n)\n", alias, m.pkg.Path())
 	fmt.Fprintf(&b, `func main() {}
 
 //export ffi_%[1]s_free
