@@ -473,10 +473,13 @@ func lowerCamel(name string) string {
 	r := []rune(name)
 	i := 0
 	for i < len(r) && unicode.IsUpper(r[i]) {
-		if i > 0 && i+1 < len(r) && unicode.IsLower(r[i+1]) {
-			break
-		}
 		i++
+	}
+	if i > 1 && i < len(r) && unicode.IsLower(r[i]) {
+		plural := r[i] == 's' && (i+1 == len(r) || unicode.IsUpper(r[i+1]))
+		if !plural {
+			i--
+		}
 	}
 	return strings.ToLower(string(r[:i])) + string(r[i:])
 }
