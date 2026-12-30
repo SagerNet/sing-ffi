@@ -44,12 +44,13 @@ type Platform struct {
 }
 
 type Flags struct {
-	Tags     []string          `json:"tags,omitempty"`
-	LDFlags  string            `json:"ldflags,omitempty"`
-	GCFlags  string            `json:"gcflags,omitempty"`
-	Trimpath bool              `json:"trimpath"`
-	BuildVCS *bool             `json:"buildvcs,omitempty"`
-	Overlay  map[string]string `json:"overlay,omitempty"`
+	Tags           []string          `json:"tags,omitempty"`
+	LDFlags        string            `json:"ldflags,omitempty"`
+	GCFlags        string            `json:"gcflags,omitempty"`
+	Trimpath       bool              `json:"trimpath"`
+	BuildVCS       *bool             `json:"buildvcs,omitempty"`
+	Overlay        map[string]string `json:"overlay,omitempty"`
+	DefaultOverlay *bool             `json:"default_overlay,omitempty"`
 }
 
 type Override struct {

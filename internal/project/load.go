@@ -7,13 +7,13 @@ import (
 	"go/version"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 
+	"github.com/sagernet/sing-ffi/internal/overlay"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 )
@@ -78,14 +78,17 @@ func Load(path string, options Options) ([]Job, error) {
 	}
 	root := filepath.Dir(path)
 	c.Package = abs(root, c.Package)
-	cmd := exec.Command("go", "env", "GOROOT", "GOVERSION")
-	cmd.Dir = c.Package
-	output, err := cmd.Output()
+	goRoot, goVersion, err := resolveToolchain(c.Package)
 	if err != nil {
-		return nil, E.Cause(err, "read Go toolchain")
+		return nil, err
 	}
-	goRoot, goVersion, _ := strings.Cut(strings.TrimSpace(string(output)), "\n")
-	goVersion = strings.TrimPrefix(goVersion, "devel ")
+	var defaultOverlay map[string]string
+	if c.Build.DefaultOverlay == nil || *c.Build.DefaultOverlay {
+		defaultOverlay, err = overlay.Extract(goVersion)
+		if err != nil {
+			return nil, E.Cause(err, "prepare default overlay")
+		}
+	}
 	var jobs []Job
 	ids := make(map[string]bool)
 	for _, p := range c.Platforms {
@@ -100,7 +103,7 @@ func Load(path string, options Options) ([]Job, error) {
 		if p.Output != "" {
 			p.Output = abs(root, p.Output)
 		}
-		j, err := c.job(p, root, goRoot, goVersion, options.Debug)
+		j, err := c.job(p, root, goRoot, goVersion, defaultOverlay, options.Debug)
 		if err != nil {
 			return nil, E.Cause(err, p.ID)
 		}
@@ -118,7 +121,7 @@ func Load(path string, options Options) ([]Job, error) {
 	return jobs, nil
 }
 
-func (c Project) job(p Platform, root, goRoot, goVersion string, debug bool) (Job, error) {
+func (c Project) job(p Platform, root, goRoot, goVersion string, defaultOverlay map[string]string, debug bool) (Job, error) {
 	if !moduleName.MatchString(c.Name) {
 		return Job{}, E.New("invalid module name ", c.Name)
 	}
@@ -131,6 +134,7 @@ func (c Project) job(p Platform, root, goRoot, goVersion string, debug bool) (Jo
 		flags := c.Build
 		flags.Tags = slices.Clone(flags.Tags)
 		flags.Overlay = make(map[string]string)
+		maps.Copy(flags.Overlay, defaultOverlay)
 		maps.Copy(flags.Overlay, c.Build.Overlay)
 		flags.apply(p.Changes)
 		for _, overrides := range [][]Override{c.Overrides, p.Overrides} {
@@ -150,14 +154,14 @@ func (c Project) job(p Platform, root, goRoot, goVersion string, debug bool) (Jo
 		if target.Simulator {
 			flags.apply(Changes{TagsAppend: []string{osName + "simulator"}})
 		}
-		overlay := make(map[string]string, len(flags.Overlay))
+		replace := make(map[string]string, len(flags.Overlay))
 		for name, file := range flags.Overlay {
 			if file != "" {
 				file = abs(root, file)
 			}
-			overlay[filepath.Join(goRoot, "src", name)] = file
+			replace[filepath.Join(goRoot, "src", name)] = file
 		}
-		flags.Overlay = overlay
+		flags.Overlay = replace
 		j.Builds = append(j.Builds, Build{Target: target, Flags: flags})
 	}
 	j.Platform.Targets = nil
